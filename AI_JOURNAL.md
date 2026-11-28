@@ -4,6 +4,21 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-11-27 21:37 EST: cargo audit in CI
+
+**Why.** The user asked for `cargo audit`, which checks every crate in `Cargo.lock` against the RustSec advisory database.
+
+**Change:**
+- `.github/workflows/ci.yml` has a second job, `audit`. It runs on `ubuntu-latest` and installs `cargo-audit` with `taiki-e/install-action@v2` (a prebuilt binary, which is fast), then runs `cargo audit`.
+- It's a separate job so that a newly published advisory fails on its own, without hiding the format, lint, build and test results. It only reads `Cargo.lock`, so it doesn't need the macOS runner.
+- `cargo-audit` 0.23.0 is installed on the user's Mac in `~/.cargo/bin` (they asked for a normal install). That folder isn't on their PATH yet; see the "Optional, for you" item in `TODO.md`.
+
+**Verified:**
+- `cargo audit` locally: 1571 advisories loaded, 215 crates scanned, nothing found, exit 0.
+- The workflow parses, with both jobs and their steps.
+
+---
+
 ## 2026-11-27 21:29 EST: Standard rustfmt formatting, and CI
 
 **Why.** The code had been formatted by hand in a house style (lines up to about 140 characters, one-line struct literals, `},` after match-arm blocks), and no `rustfmt.toml` described it. Default `cargo fmt --check` flagged 258 places across all 23 source files. The user chose the standard: rustfmt with its defaults, the most common choice in Rust. They also asked for CI covering build, format, and unit and integration tests.

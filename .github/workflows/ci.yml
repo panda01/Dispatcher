@@ -41,3 +41,18 @@ jobs:
       # Unit tests in src/ and integration tests in tests/ (none yet; picked up when added).
       - name: Unit and integration tests
         run: cargo test --locked
+
+  audit:
+    name: security advisories
+    # Its own job: a newly published advisory fails here without hiding the
+    # build and test results. It only reads Cargo.lock, so any runner will do.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit dependencies (RustSec advisory database)
+        run: cargo audit

@@ -39,7 +39,7 @@ What's done and what's left. Details and reasons for each change are in `AI_JOUR
   - shells scroll their history, with a "↑ N lines back" chip in the header;
   - less and man still get arrow keys;
   - typing or pasting returns to live output.
-- [x] **Standard rustfmt formatting and CI** (2026-11-27): `.github/workflows/ci.yml` runs format → clippy → build → tests on macOS for pushes to `master` and for pull requests.
+- [x] **Standard rustfmt formatting and CI** (2026-11-27): `.github/workflows/ci.yml` runs format → clippy → build → tests on macOS for pushes to `master` and for pull requests, plus a separate `cargo audit` job for security advisories.
 - [x] **Overview selection** is clearly visible on your iTerm2 theme.
 - [x] **New-agent name placeholder** shows the real name it will get.
 - [x] **Your `~/.zshrc`** skips the tmux picker inside dispatcher.
@@ -125,5 +125,5 @@ If rich web panes inside dispatcher become important, that's the case for the de
 - Every new folder shows claude's "trust this folder?" dialog once, before status hooks run there.
 
 ## Optional, for you
-- [ ] Add `export PATH="/opt/homebrew/opt/rustup/bin:$PATH"` to your shell profile to run `cargo` yourself. It isn't in any of your shell profiles yet.
+- [ ] Add `export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"` to your shell profile to run `cargo` yourself. The second folder is where `cargo audit` is installed. Neither is in any of your shell profiles yet.
 - [x] `git init` and a first commit (done by you: "[first commit]", "[basic run] …").
