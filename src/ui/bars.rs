@@ -24,7 +24,7 @@ pub fn draw_tab_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameR
         let active = active_agent == Some(agent.id);
         let base = if active { theme::panel() } else { Style::new() };
         let badge = agent_badge(app, agent.id);
-        let finished = badge.glyph == "✓" || matches!(app.process_status(agent.id), ProcessStatus::Exited(_));
+        let finished = badge.glyph == "✓" || matches!(app.process_status(agent.id), ProcessStatus::Exited { .. });
         let name_style = match (active, finished) {
             (true, _) => theme::bright_bold(),
             (false, true) => theme::muted(),
@@ -84,6 +84,8 @@ pub fn draw_key_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameR
         return;
     }
     let selected = app.selected_overview_item();
+    // Owns the ⌃⇧T label, which names where focus goes next.
+    let focus_label: String;
     let (left, right): (Vec<KeyHint>, Vec<KeyHint>) = match app.view {
         View::Overview => (
             vec![
@@ -97,18 +99,18 @@ pub fn draw_key_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameR
             ],
             vec![("q", "quit", Some(Command::Quit))],
         ),
-        View::Agent { agent, focus } => {
-            let mut left = vec![("⌃⇧G", "overview", Some(Command::ShowOverview)), ("⌃⇧N", "next waiting", Some(Command::NextWaiting))];
-            if app.workspace.linked_terminal(agent).is_some() {
-                let label = if focus == PaneFocus::Main { "focus terminal" } else { "focus agent" };
-                left.push(("⌃⇧T", label, Some(Command::ToggleFocus)));
+        View::Agent { focus, .. } => {
+            let mut left = vec![("⌃G", "overview", Some(Command::ShowOverview)), ("⌃⇧N", "next waiting", Some(Command::NextWaiting))];
+            if let Some(next) = app.next_focus() {
+                focus_label = next_focus_label(app, focus, next);
+                left.push(("⌃⇧T", focus_label.as_str(), Some(Command::ToggleFocus)));
             }
             left.push(("⌃⇧B", "+ terminal", Some(Command::NewTerminal)));
             (left, vec![("⌃⇧W", "close", app.focused_item().map(Command::Close))])
         },
         View::Terminal { terminal } => (
             vec![
-                ("⌃⇧G", "overview", Some(Command::ShowOverview)),
+                ("⌃G", "overview", Some(Command::ShowOverview)),
                 ("⌃⇧N", "next waiting", Some(Command::NextWaiting)),
                 ("⌃⇧B", "+ terminal", Some(Command::NewTerminal)),
             ],
@@ -122,6 +124,18 @@ pub fn draw_key_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameR
     let right_width: u16 = right.iter().map(|(key, label, _)| text_width(key) + text_width(label) + 4).sum();
     row.align_right(right_width);
     write_hints(&mut row, &right, base, record);
+}
+
+/// "focus terminal" from the agent, "focus storybook" between shells, "focus agent" from the last.
+fn next_focus_label(app: &App, current: PaneFocus, next: PaneFocus) -> String {
+    match (current, next) {
+        (_, PaneFocus::Main) => "focus agent".to_string(),
+        (PaneFocus::Main, PaneFocus::Shell(_)) => "focus terminal".to_string(),
+        (PaneFocus::Shell(_), PaneFocus::Shell(shell)) => {
+            let name = app.workspace.terminal(shell).map_or("terminal", |terminal| terminal.name.as_str());
+            format!("focus {name}")
+        },
+    }
 }
 
 fn write_hints(row: &mut RowWriter, hints: &[KeyHint], base: Style, record: &mut FrameRecord) {

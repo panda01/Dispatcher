@@ -58,15 +58,18 @@ fn draw_agent_list(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRe
         let elapsed = badge.elapsed.map(|elapsed| format!(" · {elapsed}")).unwrap_or_default();
         row.text(&format!("{}{elapsed}", badge.label), base.patch(badge.style));
         row.pad_to(LINK_COLUMN, base);
-        match app.workspace.linked_terminal(agent.id) {
-            Some(terminal) => {
-                row.text(&format!("↳ {} ", terminal.name), base.patch(theme::text()));
-                let (status, style) = process_badge(app.process_status(terminal.id));
-                row.text(&status, base.patch(style));
-            },
-            None => {
-                row.text("↳ no terminal", base.patch(theme::muted()));
-            },
+        // "↳ web-dev ● · storybook ✕ exit 1"
+        let shells = app.workspace.linked_terminals(agent.id);
+        if shells.is_empty() {
+            row.text("↳ no terminal", base.patch(theme::muted()));
+        }
+        for (index, shell) in shells.iter().enumerate() {
+            row.text(if index == 0 { "↳ " } else { " · " }, base.patch(theme::muted()));
+            row.text(&format!("{} ", shell.name), base.patch(theme::text()));
+            let status = app.process_status(shell.id);
+            let (badge, style) = process_badge(status);
+            let shown = if let ProcessStatus::Running { .. } = status { "●" } else { badge.as_str() };
+            row.text(shown, base.patch(style));
         }
         if let Some(question) = app.activities.get(&agent.id).filter(|activity| activity.needs_input()).and_then(|activity| activity.attention.as_deref()) {
             row.text(&format!("    {question}"), base.patch(theme::alert()));
@@ -97,7 +100,7 @@ fn draw_terminals_strip(app: &App, area: Rect, buf: &mut Buffer, record: &mut Fr
         }
         row.text(&format!("{glyph} "), base.patch(status_style));
         row.text(&terminal.name, base.patch(if is_selected { theme::bright_bold() } else { theme::text() }));
-        if let ProcessStatus::Exited(_) = status {
+        if let ProcessStatus::Exited { .. } = status {
             row.text(&format!(" {}", badge_words.next().unwrap_or_default()), base.patch(status_style));
         }
         let linked_name = terminal.linked_agent.and_then(|agent| app.workspace.agent(agent)).map(|agent| agent.name.as_str());

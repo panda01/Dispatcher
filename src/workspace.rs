@@ -19,7 +19,7 @@ pub struct Terminal {
     pub cwd: PathBuf,
     /// `None` runs an interactive login shell.
     pub command: Option<String>,
-    /// The link is stored only here; an agent's terminal is a lookup.
+    /// The link is stored only here; an agent's shells are a lookup.
     pub linked_agent: Option<ItemId>,
 }
 
@@ -49,7 +49,7 @@ impl Workspace {
         unique_name(base, self.agents.iter().map(|agent| agent.name.as_str()))
     }
 
-    /// Adds a terminal, optionally linked to `link_to` (which then loses any previous terminal).
+    /// Adds a terminal, optionally linked to `link_to` (next to that agent's other shells).
     pub fn add_terminal(&mut self, cwd: &Path, command: Option<String>, link_to: Option<ItemId>) -> ItemId {
         let id = self.allocate_id();
         let base_name = terminal_name_for(command.as_deref());
@@ -79,20 +79,16 @@ impl Workspace {
         self.terminals.iter().find(|terminal| terminal.id == id)
     }
 
-    pub fn linked_terminal(&self, agent: ItemId) -> Option<&Terminal> {
-        self.terminals.iter().find(|terminal| terminal.linked_agent == Some(agent))
+    /// The shells shown next to `agent`, top to bottom (creation order).
+    pub fn linked_terminals(&self, agent: ItemId) -> Vec<&Terminal> {
+        self.terminals.iter().filter(|terminal| terminal.linked_agent == Some(agent)).collect()
     }
 
-    /// Links `terminal` to `agent`. An agent has at most one terminal, so any
-    /// terminal already linked to it is unlinked.
+    /// Links `terminal` to `agent`, next to its other shells. A terminal belongs
+    /// to at most one agent, so linking moves it.
     pub fn link(&mut self, terminal: ItemId, agent: ItemId) {
         if self.agent(agent).is_none() {
             return;
-        }
-        for other in &mut self.terminals {
-            if other.linked_agent == Some(agent) {
-                other.linked_agent = None;
-            }
         }
         if let Some(terminal) = self.terminals.iter_mut().find(|candidate| candidate.id == terminal) {
             terminal.linked_agent = Some(agent);
@@ -178,13 +174,27 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_has_at_most_one_linked_terminal() {
+    fn an_agent_has_several_shells_in_creation_order() {
         let mut workspace = Workspace::default();
         let agent = workspace.add_agent("api", Path::new("/tmp"));
         let first = workspace.add_terminal(Path::new("/tmp"), Some("npm run dev".into()), Some(agent));
         let second = workspace.add_terminal(Path::new("/tmp"), None, Some(agent));
-        assert_eq!(workspace.linked_terminal(agent).map(|terminal| terminal.id), Some(second));
-        assert_eq!(workspace.terminal(first).unwrap().linked_agent, None);
+        let third = workspace.add_terminal(Path::new("/tmp"), Some("ls".into()), Some(agent));
+        let shells: Vec<ItemId> = workspace.linked_terminals(agent).iter().map(|shell| shell.id).collect();
+        assert_eq!(shells, vec![first, second, third]);
+    }
+
+    #[test]
+    fn linking_moves_a_shell_between_agents() {
+        let mut workspace = Workspace::default();
+        let api = workspace.add_agent("api", Path::new("/tmp"));
+        let web = workspace.add_agent("web", Path::new("/tmp"));
+        let shell = workspace.add_terminal(Path::new("/tmp"), None, Some(api));
+        let other = workspace.add_terminal(Path::new("/tmp"), None, Some(api));
+        workspace.link(shell, web);
+        let api_shells: Vec<ItemId> = workspace.linked_terminals(api).iter().map(|shell| shell.id).collect();
+        assert_eq!(api_shells, vec![other]);
+        assert_eq!(workspace.linked_terminals(web).len(), 1);
     }
 
     #[test]

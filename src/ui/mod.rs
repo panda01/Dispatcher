@@ -55,7 +55,7 @@ pub fn draw(app: &App, frame: &mut Frame) -> FrameRecord {
     bars::draw_tab_bar(app, areas.tab_bar, buf, &mut record);
     match app.view {
         View::Overview => overview::draw(app, areas.body, buf, &mut record),
-        View::Agent { agent, focus } => panes::draw_agent_view(app, agent, focus, areas.body, buf, &mut record),
+        View::Agent { agent, .. } => panes::draw_agent_view(app, agent, areas.body, buf, &mut record),
         View::Terminal { terminal } => panes::draw_terminal_view(app, terminal, areas.body, buf, &mut record),
     }
     match &app.prompt {

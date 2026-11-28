@@ -1,50 +1,80 @@
 # TODO
 
-Work that's planned but not built yet. Newest decisions are in `AI_JOURNAL.md`.
+What's done and what's left. Details and reasons for each change are in `AI_JOURNAL.md` (newest first).
 
 ---
 
-## 1. Multiple shells next to an agent (planned, not started)
+## Done ✅
+- [x] **Milestone 0, setup:**
+  - Rust toolchain (Homebrew rustup);
+  - `cargo init --vcs none`;
+  - `.gitignore`;
+  - `AI_JOURNAL.md`.
+- [x] **Milestone 1, terminal engine spike:**
+  - alacritty_terminal PTYs;
+  - rendering that keeps your iTerm2 colors;
+  - key encoding (legacy + kitty, Shift+Enter);
+  - bracketed paste;
+  - host color query;
+  - clean shutdown (SIGHUP → SIGTERM → SIGKILL);
+  - startup in under 10ms.
+- [x] **Milestone 2, views from the canvas:**
+  - tabs, agent view, linked terminal, standalone terminal view;
+  - prompt bar (new agent, new terminal, link);
+  - close, restart and unlink, with confirmations;
+  - mouse clicks;
+  - overview list and TERMINALS strip.
+- [x] **Milestone 4, claude status through hooks:**
+  - ◐ ▲ ✓ ○ ✕ everywhere;
+  - "▲ N waiting" badge;
+  - alert banner;
+  - next waiting (⌃⇧N, tab);
+  - quick answer 1-3;
+  - Esc-interrupt detected through claude's window title;
+  - stale-socket cleanup.
+- [x] **Multiple shells next to an agent** (item 1 below).
+- [x] **Plain Ctrl+G opens the overview** (claude was opening vi on it).
+- [x] **Overview selection** is clearly visible on your iTerm2 theme.
+- [x] **New-agent name placeholder** shows the real name it will get.
+- [x] **Your `~/.zshrc`** skips the tmux picker inside dispatcher.
+- [x] **`git init` and first commits** (done by you).
 
-**Goal.** An agent can have any number of linked shells, for example a dev server, a test watcher and a scratch shell, instead of exactly one.
+---
 
-### Three ways to lay it out
+## 1. Multiple shells next to an agent ✅ done (2026-11-27)
+Built as option A, "focused shell grows". See the top entry in `AI_JOURNAL.md`. Possible follow-ups:
+- [ ] A keyboard way to link an *existing* terminal when an agent already has shells. "+ link terminal" only appears while an agent has none.
+- [ ] Listening ports in each shell header (":3000"), which arrives with milestone 5.
 
-| | **A. Stacked in the side column** ⭐ recommended | **B. Tabs inside the side pane** | **C. Drawer under the agent** |
-|---|---|---|---|
-| Looks like | The design's right-hand column split top to bottom, one header + pane per shell | One shell visible at a time, with a row of tabs `↳ api-dev │ web-dev │ +` above it | Shells side by side in a strip under the agent pane |
-| See several at once | Yes | No | Yes |
-| Shell size | Shorter as you add more (3 shells at 48 rows → 16/15/15) | Always the full column height | Full width, but short |
-| Agent pane | Never changes size when shells are added | Never changes size | Gets shorter, so claude reflows on every add/remove |
-| Fits the canvas | Closest: it's the existing side column, repeated | Close | Departs from the design |
-| Work | Smallest | Medium (a tab row, plus click and key handling) | Medium, and touches the agent's size logic |
+---
 
-**Why A:** it extends the design you already have, you can watch every shell at once, and the agent's pane, so claude, never reflows.
+## 1b. Plannotator reviews (planned, not started)
 
-**Open choice for A:** what to do when there are too many shells for the height (each slice under about 4 rows). Option 1: show the first few and a "+2 more" row that opens the rest. Option 2: switch that agent's column to tabs (B) past a threshold.
+**Problem.** Plannotator hooks claude's ExitPlanMode permission request, opens the plan in its web UI, and ends claude's turn. Your decision comes back later as a new prompt. Today dispatcher flashes ▲ NEEDS INPUT ("Allow ExitPlanMode?"), then shows **✓ DONE** for the whole time the plan waits in review. That's wrong: the agent is waiting on you.
 
-### Build path (option A)
-- [ ] `src/workspace.rs`: drop the "one terminal per agent" rule.
-  - Replace `linked_terminal(agent)` with `linked_terminals(agent) -> Vec<&Terminal>`, in creation order.
-  - `link()` moves a terminal to the agent without unlinking its other shells.
-  - Unit tests: several shells per agent; linking moves a shell between agents.
-- [ ] `src/ui/layout.rs`: `pane_areas(body, side_panes: usize)` returns the side column as an equal-height stack of header + pane slices, with any remainder going to the top slices.
-  - Tests: 1 and 3 slices; the agent pane doesn't depend on the count; tiny screens don't underflow.
-- [ ] `src/app.rs`:
-  - `PaneFocus::Side` becomes `PaneFocus::Linked(terminal id)`.
-  - ⌃⇧T cycles agent → shell 1 → shell 2 → … → agent.
-  - Opening a linked shell from the overview focuses that shell.
-  - Unlinking or closing the focused shell returns focus to the agent.
-  - `pane_size_for` uses the shell's slot in the stack, and all shells resize when one is added or removed.
-- [ ] `src/ui/panes.rs`: draw every linked shell with its own header (restart, unlink, ×). The divider is bright when any shell has focus, and the focused shell's header is highlighted.
-- [ ] `src/ui/bars.rs`: the ⌃⇧T hint reads "next pane". The agent header always offers "+ link terminal", even when it already has shells.
-- [ ] `src/ui/overview.rs`: an agent row lists all its shells (`↳ api-dev ● · web-dev ✕`). The milestone 5 tile footer does the same.
-- [ ] Prompts: "link to ‹agent›" in new-terminal *adds* a shell. The link prompt lists the terminals not already linked to this agent.
-- [ ] **Verify end to end** (test tmux at 160×48):
-  - three linked shells get heights 16/15/15;
-  - ⌃⇧T visits each one;
-  - unlinking the middle shell resizes the other two;
-  - claude's width stays the same throughout.
+- [ ] **First, confirm the event order.** Run one real plannotator review with `DISPATCHER_LOG_HOOKS=1` and write down the order of PreToolUse / PermissionRequest / PostToolUseFailure / Stop, and the prompt that arrives with the decision. Subscribe to `PostToolUseFailure` if the review's "not approved yet" result only shows up there.
+- [ ] **"▲ IN REVIEW" status** (`src/agent_status.rs`):
+  - When a turn includes `ExitPlanMode` or plannotator's own tool (`mcp__plannotator__plannotator`, used for code reviews and annotations) and then ends without plannotator's answer, the agent becomes IN REVIEW.
+  - Its attention message is "plan waiting for review in Plannotator".
+  - It counts as waiting: the "▲ N waiting" badge, the alert banner, ⌃⇧N and tab, and the overview row all include it.
+  - It clears on the next UserPromptSubmit, which is plannotator delivering the decision, and the agent goes to ◐ WORKING.
+- [ ] **Open the review in the browser.**
+  - Plannotator's result text includes the review URL (`http://localhost:<port>`). Keep the latest URL per agent.
+  - One key, plus a click on the banner or header, runs `open <url>`. Pick a key that doesn't clash with programs; Enter on the banner is a candidate.
+  - If no URL was captured, say so loudly in a notice rather than doing nothing.
+- [ ] **Verify end to end, then write unit tests:**
+  - a real plan review shows ▲ IN REVIEW;
+  - the key opens the right page;
+  - approving moves the agent to ◐ WORKING.
+
+  Unit tests come afterwards, for the event-sequence → status mapping and for extracting the URL.
+
+**Showing plannotator *inside* dispatcher was considered and rejected for the TUI:**
+- A browser engine in the terminal (Carbonyl or Browsh) renders it blocky and worse than the browser.
+- An inline iTerm2 screenshot is read-only, so you can't annotate or approve.
+- Rebuilding its view natively duplicates plannotator and breaks whenever its API changes.
+
+If rich web panes inside dispatcher become important, that's the case for the desktop-app routes (Tauri or native), where a pane can host a web view directly.
 
 ---
 
@@ -75,14 +105,13 @@ Work that's planned but not built yet. Newest decisions are in `AI_JOURNAL.md`.
 
 ## Decisions waiting on you
 - [ ] **Alert banner placement.** It currently replaces the key-hint bar. The canvas gives it its own row, but that would resize every PTY whenever an alert comes or goes. Keep it, or switch?
-- [ ] **Shortcuts: plain Ctrl or Ctrl+Shift** (parked). With plain Ctrl, programs inside lose these keys:
+- [ ] **Shortcuts: plain Ctrl or Ctrl+Shift** (parked). **Ctrl+G is already plain** (2026-11-27): it opens the overview, and Ctrl+Shift+G still works too. With plain Ctrl, programs inside would also lose:
   - Ctrl+W: delete-word in zsh and claude;
-  - Ctrl+G: claude's open-in-editor;
   - Ctrl+T: claude's todo list, zsh's transpose;
   - Ctrl+N: zsh's next-history;
   - Ctrl+B: zsh's back-one-character.
 
-  Middle ground: plain Ctrl for G, N, T and B, keep Ctrl+Shift+W for close.
+  Middle ground: plain Ctrl for N, T and B, keep Ctrl+Shift+W for close.
 
 ## Known limits (not scheduled)
 - Selecting text with the mouse needs Option-drag, because dispatcher captures the mouse.
@@ -90,5 +119,5 @@ Work that's planned but not built yet. Newest decisions are in `AI_JOURNAL.md`.
 - Every new folder shows claude's "trust this folder?" dialog once, before status hooks run there.
 
 ## Optional, for you
-- [ ] Add `export PATH="/opt/homebrew/opt/rustup/bin:$PATH"` to your shell profile to run `cargo` yourself.
-- [ ] `git init` and a first commit. `.gitignore` already excludes `/target`.
+- [ ] Add `export PATH="/opt/homebrew/opt/rustup/bin:$PATH"` to your shell profile to run `cargo` yourself. It isn't in any of your shell profiles yet.
+- [x] `git init` and a first commit (done by you: "[first commit]", "[basic run] …").

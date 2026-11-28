@@ -11,6 +11,7 @@ use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, TermMode};
+use alacritty_terminal::vte::ansi::Processor;
 use alacritty_terminal::{Term, tty};
 use anyhow::{Context, Result};
 
@@ -119,6 +120,11 @@ impl PtySession {
         let proxy = PtyEventProxy::new(id, app_events);
         let config = Config { kitty_keyboard: true, ..Config::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &size.term_size(), proxy.clone())));
+        if let Some(preface) = &spec.preface {
+            // Safe to write directly: the PTY reader hasn't started yet.
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut *term.lock(), preface.as_bytes());
+        }
 
         let options = tty::Options {
             shell: Some(tty::Shell::new(spec.program.clone(), spec.args.clone())),

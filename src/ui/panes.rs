@@ -1,38 +1,57 @@
-//! The agent view (agent plus its linked terminal) and the standalone terminal view.
+//! The agent view (agent plus its shells, stacked as an accordion) and the
+//! standalone terminal view.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
-use super::layout::pane_areas;
+use super::layout::{pane_areas, side_stack};
 use super::status::agent_badge;
 use super::{FrameRecord, PaneRegion, RowWriter, text_width, theme};
 use crate::app::{App, Command, PaneFocus, ProcessStatus};
 use crate::paths::display_path;
-use crate::terminal_view::render_terminal;
+use crate::terminal_view::{render_terminal, render_terminal_tail};
 use crate::ui::format::compact_duration;
 use crate::workspace::{Agent, ItemId, Terminal};
 
-pub fn draw_agent_view(app: &App, agent_id: ItemId, focus: PaneFocus, body: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
+pub fn draw_agent_view(app: &App, agent_id: ItemId, body: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
     let Some(agent) = app.workspace.agent(agent_id) else { return };
-    let linked = app.workspace.linked_terminal(agent_id);
-    let areas = pane_areas(body, linked.is_some());
+    let shells = app.workspace.linked_terminals(agent_id);
+    let areas = pane_areas(body, !shells.is_empty());
+    // Resolves a focused shell that was unlinked or closed back to the agent.
+    let focused_item = app.focused_item();
 
-    draw_agent_header(app, agent, linked.is_none(), areas.main_header, buf, record);
-    let main_focused = focus == PaneFocus::Main || linked.is_none();
+    draw_agent_header(app, agent, shells.is_empty(), areas.main_header, buf, record);
+    let main_focused = focused_item == Some(agent.id);
     draw_process(app, agent.id, areas.main, main_focused, buf, record);
     record.click(areas.main, Command::Focus(PaneFocus::Main));
 
-    if let (Some(terminal), Some(side)) = (linked, areas.side) {
-        let side_focused = !main_focused;
-        let divider_style = Style::new().fg(if side_focused { theme::BRIGHT } else { theme::BORDER });
-        for y in side.divider.y..side.divider.y + side.divider.height {
-            buf.set_string(side.divider.x, y, "│", divider_style);
-        }
-        draw_terminal_header(app, terminal, true, side_focused, side.header, buf, record);
-        draw_process(app, terminal.id, side.pane, side_focused, buf, record);
-        record.click(side.pane, Command::Focus(PaneFocus::Side));
+    let Some(side) = areas.side else { return };
+    let divider_style = Style::new().fg(if main_focused { theme::BORDER } else { theme::BRIGHT });
+    for y in side.divider.y..side.divider.y + side.divider.height {
+        buf.set_string(side.divider.x, y, "│", divider_style);
     }
+    let expanded = app.expanded_shell_of(agent_id);
+    let expanded_index = shells.iter().position(|shell| Some(shell.id) == expanded).unwrap_or(0);
+    let stack = side_stack(side.column, shells.len(), expanded_index);
+    for (shell, slot) in shells.iter().zip(&stack.slots) {
+        if slot.header.height == 0 {
+            continue;
+        }
+        let focused = focused_item == Some(shell.id);
+        // The whole header focuses the shell; its buttons are registered after, so they win.
+        record.click(slot.header, Command::Focus(PaneFocus::Shell(shell.id)));
+        draw_terminal_header(app, shell, true, focused, slot.header, buf, record);
+        if slot.expanded {
+            draw_process(app, shell.id, slot.body, focused, buf, record);
+        } else {
+            draw_process_tail(app, shell.id, slot.body, buf, record);
+        }
+        record.click(slot.body, Command::Focus(PaneFocus::Shell(shell.id)));
+    }
+    let mut button_row = RowWriter::new(buf, stack.add_button);
+    let button = button_row.text(&format!(" + terminal next to {} ", agent.name), theme::muted());
+    record.click(button, Command::NewTerminal);
 }
 
 pub fn draw_terminal_view(app: &App, terminal_id: ItemId, body: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
@@ -86,8 +105,12 @@ fn draw_terminal_header(
         row.text(&format!("   {command} · {}", display_path(&terminal.cwd)), base.patch(theme::muted()));
     }
     row.text("  ", base);
-    let (status, status_style) = process_badge(app.process_status(terminal.id));
+    let process_status = app.process_status(terminal.id);
+    let (status, status_style) = process_badge(process_status);
     row.text(&status, base.patch(status_style));
+    if let ProcessStatus::Exited { since, .. } = process_status {
+        row.text(&format!(" · {}", compact_duration(since.elapsed())), base.patch(theme::muted()));
+    }
 
     let mut buttons = vec![(" restart ", Command::Restart(terminal.id))];
     if is_side_pane {
@@ -123,6 +146,14 @@ fn draw_process(app: &App, item: ItemId, area: Rect, focused: bool, buf: &mut Bu
     }
 }
 
+/// A collapsed shell: just its newest lines, no cursor.
+fn draw_process_tail(app: &App, item: ItemId, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
+    record.panes.push(PaneRegion { area, item });
+    if let Some(process) = app.processes.get(&item) {
+        render_terminal_tail(&process.pty.term().lock(), area, buf);
+    }
+}
+
 /// "○ exited", "✕ exit 1" or "✕ stopped" (killed by a signal).
 fn exit_label(code: Option<i32>) -> String {
     match code {
@@ -136,8 +167,8 @@ fn exit_label(code: Option<i32>) -> String {
 pub fn process_badge(status: ProcessStatus) -> (String, Style) {
     match status {
         ProcessStatus::Running { since } => (format!("● up {}", compact_duration(since.elapsed())), theme::working()),
-        ProcessStatus::Exited(Some(0)) => (exit_label(Some(0)), theme::muted()),
-        ProcessStatus::Exited(code) => (exit_label(code), theme::error()),
+        ProcessStatus::Exited { code: Some(0), .. } => (exit_label(Some(0)), theme::muted()),
+        ProcessStatus::Exited { code, .. } => (exit_label(code), theme::error()),
         ProcessStatus::NotStarted => ("○ not running".to_string(), theme::muted()),
     }
 }

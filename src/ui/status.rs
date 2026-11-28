@@ -20,7 +20,7 @@ pub struct AgentBadge {
 }
 
 pub fn agent_badge(app: &App, agent: ItemId) -> AgentBadge {
-    if let ProcessStatus::Exited(code) = app.process_status(agent) {
+    if let ProcessStatus::Exited { code, .. } = app.process_status(agent) {
         let label = match code {
             Some(0) => "EXITED".to_string(),
             Some(code) => format!("EXITED {code}"),

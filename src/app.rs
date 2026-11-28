@@ -27,7 +27,7 @@ use crate::prompt::{
 use crate::pty_session::{PaneSize, PtySession, stop_children};
 use crate::spawn_spec::{SpawnSpec, claude_spec, shell_spec};
 use crate::terminal_view::CursorPlacement;
-use crate::ui::layout::{pane_areas, screen_areas};
+use crate::ui::layout::{pane_areas, screen_areas, shell_pane_size};
 use crate::ui::{self, ClickTarget, PaneRegion};
 use crate::workspace::{ItemId, ItemKind, Workspace};
 
@@ -39,8 +39,8 @@ const FALLBACK_CELL_PIXELS: (u16, u16) = (8, 16);
 pub enum PaneFocus {
     /// The agent (or the standalone terminal).
     Main,
-    /// The agent's linked terminal.
-    Side,
+    /// One of the shells next to the agent.
+    Shell(ItemId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,13 +75,15 @@ pub enum Command {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessStatus {
     Running { since: Instant },
-    Exited(Option<i32>),
+    Exited { code: Option<i32>, since: Instant },
     NotStarted,
 }
 
 pub struct Process {
     pub pty: PtySession,
     started_at: Instant,
+    /// When the process ended, for "✕ exit 1 · 3m".
+    exited_at: Option<Instant>,
 }
 
 /// What every claude launch gets so its hooks reach this app.
@@ -98,6 +100,8 @@ pub struct App {
     pub activities: HashMap<ItemId, AgentActivity>,
     /// Alerts the user dismissed, keyed by agent, valid while its status hasn't changed.
     dismissed_alerts: HashMap<ItemId, Instant>,
+    /// Which of an agent's shells is expanded in its side column (agent → terminal).
+    expanded_shells: HashMap<ItemId, ItemId>,
     claude_launch: ClaudeLaunch,
     pub view: View,
     pub prompt: Option<Prompt>,
@@ -133,6 +137,7 @@ impl App {
             processes: HashMap::new(),
             activities: HashMap::new(),
             dismissed_alerts: HashMap::new(),
+            expanded_shells: HashMap::new(),
             claude_launch,
             view: View::Overview,
             prompt: None,
@@ -189,6 +194,7 @@ impl App {
                     if process.pty.exit.is_none() || code.is_some() {
                         process.pty.exit = Some(code);
                     }
+                    process.exited_at.get_or_insert_with(Instant::now);
                 }
             },
             AppEvent::Title(session, title) => {
@@ -228,7 +234,7 @@ impl App {
         match self.processes.get(&item) {
             None => ProcessStatus::NotStarted,
             Some(process) => match process.pty.exit {
-                Some(code) => ProcessStatus::Exited(code),
+                Some(code) => ProcessStatus::Exited { code, since: process.exited_at.unwrap_or(process.started_at) },
                 None => ProcessStatus::Running { since: process.started_at },
             },
         }
@@ -278,11 +284,31 @@ impl App {
         match self.view {
             View::Overview => None,
             View::Terminal { terminal } => Some(terminal),
-            View::Agent { agent, focus: PaneFocus::Side } => {
-                self.workspace.linked_terminal(agent).map(|terminal| terminal.id).or(Some(agent))
+            View::Agent { agent, focus: PaneFocus::Shell(terminal) } => {
+                let still_linked = self.workspace.terminal(terminal).is_some_and(|shell| shell.linked_agent == Some(agent));
+                Some(if still_linked { terminal } else { agent })
             },
             View::Agent { agent, focus: PaneFocus::Main } => Some(agent),
         }
+    }
+
+    /// The shell shown expanded next to `agent`: the last one focused, else the first.
+    pub fn expanded_shell_of(&self, agent: ItemId) -> Option<ItemId> {
+        let shells = self.workspace.linked_terminals(agent);
+        let remembered = self.expanded_shells.get(&agent).filter(|shell| shells.iter().any(|linked| linked.id == **shell));
+        remembered.copied().or_else(|| shells.first().map(|shell| shell.id))
+    }
+
+    /// Where ⌃⇧T goes next in the agent view: agent → shell 1 → shell 2 → … → agent.
+    pub fn next_focus(&self) -> Option<PaneFocus> {
+        let View::Agent { agent, focus } = self.view else { return None };
+        let mut stops = vec![PaneFocus::Main];
+        stops.extend(self.workspace.linked_terminals(agent).iter().map(|shell| PaneFocus::Shell(shell.id)));
+        if stops.len() < 2 {
+            return None;
+        }
+        let current = stops.iter().position(|stop| *stop == focus).unwrap_or(0);
+        Some(stops[(current + 1) % stops.len()])
     }
 
     fn overview_items(&self) -> Vec<ItemId> {
@@ -335,9 +361,14 @@ impl App {
         }
     }
 
-    /// Ctrl+Shift+letter shortcuts work everywhere a prompt isn't open.
+    /// App shortcuts work everywhere a prompt isn't open: Ctrl+Shift+letter, plus
+    /// plain Ctrl+G for the overview (as the design labels it). Programs inside
+    /// therefore never receive Ctrl+G (claude's open-in-editor, nano's help).
     fn shortcut_command(&self, key: &KeyEvent) -> Option<Command> {
-        let letter = app_shortcut_letter(key)?;
+        if ctrl_letter(key, false) == Some('g') {
+            return Some(Command::ShowOverview);
+        }
+        let letter = ctrl_letter(key, true)?;
         match letter {
             'g' => Some(Command::ShowOverview),
             'n' => Some(Command::NextWaiting),
@@ -378,7 +409,7 @@ impl App {
 
     fn handle_pane_key(&mut self, key: &KeyEvent) {
         let Some(item) = self.focused_item() else { return };
-        if matches!(self.process_status(item), ProcessStatus::Exited(_)) {
+        if matches!(self.process_status(item), ProcessStatus::Exited { .. }) {
             if key.code == KeyCode::Enter {
                 self.run(Command::Restart(item));
             }
@@ -449,16 +480,13 @@ impl App {
                 }
             },
             Command::ToggleFocus => {
-                if let View::Agent { agent, focus } = self.view
-                    && self.workspace.linked_terminal(agent).is_some()
-                {
-                    let focus = if focus == PaneFocus::Main { PaneFocus::Side } else { PaneFocus::Main };
-                    self.view = View::Agent { agent, focus };
+                if let Some(focus) = self.next_focus() {
+                    self.run(Command::Focus(focus));
                 }
             },
             Command::Focus(focus) => {
                 if let View::Agent { agent, .. } = self.view {
-                    self.view = View::Agent { agent, focus };
+                    self.focus_in_agent_view(agent, focus);
                 }
             },
             Command::NewAgent => self.open_new_agent_prompt(),
@@ -466,9 +494,7 @@ impl App {
             Command::LinkTerminal(agent) => self.open_link_prompt(agent),
             Command::Unlink(terminal) => {
                 self.workspace.unlink(terminal);
-                if let View::Agent { agent, .. } = self.view {
-                    self.view = View::Agent { agent, focus: PaneFocus::Main };
-                }
+                self.unfocus_shell(terminal);
                 self.sync_pane_sizes();
             },
             Command::Restart(item) => {
@@ -484,13 +510,28 @@ impl App {
     fn open(&mut self, item: ItemId) {
         match self.workspace.kind_of(item) {
             Some(ItemKind::Agent) => self.view = View::Agent { agent: item, focus: PaneFocus::Main },
-            Some(ItemKind::Terminal) => {
-                self.view = match self.workspace.terminal(item).and_then(|terminal| terminal.linked_agent) {
-                    Some(agent) => View::Agent { agent, focus: PaneFocus::Side },
-                    None => View::Terminal { terminal: item },
-                };
+            Some(ItemKind::Terminal) => match self.workspace.terminal(item).and_then(|terminal| terminal.linked_agent) {
+                Some(agent) => self.focus_in_agent_view(agent, PaneFocus::Shell(item)),
+                None => self.view = View::Terminal { terminal: item },
             },
             None => {},
+        }
+    }
+
+    /// Shows `agent` with `focus`; a focused shell also becomes the expanded one.
+    fn focus_in_agent_view(&mut self, agent: ItemId, focus: PaneFocus) {
+        if let PaneFocus::Shell(shell) = focus {
+            self.expanded_shells.insert(agent, shell);
+        }
+        self.view = View::Agent { agent, focus };
+    }
+
+    /// If `terminal` had focus in the agent view, focus goes back to the agent.
+    fn unfocus_shell(&mut self, terminal: ItemId) {
+        if let View::Agent { agent, focus: PaneFocus::Shell(focused) } = self.view
+            && focused == terminal
+        {
+            self.view = View::Agent { agent, focus: PaneFocus::Main };
         }
     }
 
@@ -662,7 +703,7 @@ impl App {
                 if let Some((terminal, _)) = form.choices.get(form.index) {
                     self.workspace.link(*terminal, form.agent);
                     self.sync_pane_sizes();
-                    self.view = View::Agent { agent: form.agent, focus: PaneFocus::Side };
+                    self.focus_in_agent_view(form.agent, PaneFocus::Shell(*terminal));
                 }
                 Ok(())
             },
@@ -727,10 +768,9 @@ impl App {
             ConfirmAction::CloseTerminal(terminal) => {
                 self.processes.remove(&terminal);
                 self.workspace.remove_terminal(terminal);
-                match self.view {
-                    View::Terminal { terminal: shown } if shown == terminal => self.view = View::Overview,
-                    View::Agent { agent, .. } => self.view = View::Agent { agent, focus: PaneFocus::Main },
-                    _ => {},
+                self.unfocus_shell(terminal);
+                if self.view == (View::Terminal { terminal }) {
+                    self.view = View::Overview;
                 }
             },
             ConfirmAction::Quit => self.should_quit = true,
@@ -751,7 +791,7 @@ impl App {
         let pty = PtySession::spawn(session, &spec, size, self.app_events.clone())?;
         self.next_session_id = session;
         // Replacing an old process drops it, which stops it in the background.
-        self.processes.insert(item, Process { pty, started_at: Instant::now() });
+        self.processes.insert(item, Process { pty, started_at: Instant::now(), exited_at: None });
         if self.workspace.agent(item).is_some() {
             self.activities.insert(item, AgentActivity::starting());
         }
@@ -775,15 +815,19 @@ impl App {
     /// so switching views never makes a program reflow.
     fn pane_size_for(&self, item: ItemId) -> PaneSize {
         let body = screen_areas(self.screen).body;
-        let pane = match self.workspace.kind_of(item) {
-            Some(ItemKind::Agent) => pane_areas(body, self.workspace.linked_terminal(item).is_some()).main,
-            Some(ItemKind::Terminal) if self.workspace.terminal(item).is_some_and(|terminal| terminal.linked_agent.is_some()) => {
-                pane_areas(body, true).side.map_or(body, |side| side.pane)
+        let linked_agent = self.workspace.terminal(item).and_then(|terminal| terminal.linked_agent);
+        let size_of = |pane: Rect| (pane.width, pane.height);
+        let (columns, lines) = match (self.workspace.kind_of(item), linked_agent) {
+            (Some(ItemKind::Agent), _) => size_of(pane_areas(body, !self.workspace.linked_terminals(item).is_empty()).main),
+            // Every shell of an agent is sized as the expanded one, so focus changes never resize.
+            (Some(ItemKind::Terminal), Some(agent)) => {
+                let shells = self.workspace.linked_terminals(agent).len();
+                pane_areas(body, true).side.map_or(size_of(body), |side| shell_pane_size(side.column, shells))
             },
-            _ => pane_areas(body, false).main,
+            _ => size_of(pane_areas(body, false).main),
         };
         let (cell_width, cell_height) = self.cell_pixels;
-        PaneSize { columns: pane.width.max(1), lines: pane.height.max(1), cell_width, cell_height }
+        PaneSize { columns: columns.max(1), lines: lines.max(1), cell_width, cell_height }
     }
 
     fn sync_pane_sizes(&mut self) {
@@ -796,11 +840,13 @@ impl App {
     }
 }
 
-/// The letter of a Ctrl+Shift+letter app shortcut. Only distinguishable from
-/// Ctrl+letter when the host terminal speaks the kitty keyboard protocol.
-fn app_shortcut_letter(key: &KeyEvent) -> Option<char> {
+/// The letter of Ctrl+letter (`with_shift` false) or Ctrl+Shift+letter (true).
+/// The two are only distinguishable when the host terminal speaks the kitty
+/// keyboard protocol.
+fn ctrl_letter(key: &KeyEvent, with_shift: bool) -> Option<char> {
     let modifiers = key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::SUPER);
-    if modifiers != KeyModifiers::CONTROL | KeyModifiers::SHIFT {
+    let wanted = if with_shift { KeyModifiers::CONTROL | KeyModifiers::SHIFT } else { KeyModifiers::CONTROL };
+    if modifiers != wanted {
         return None;
     }
     match key.code {
@@ -828,10 +874,34 @@ mod tests {
     #[test]
     fn only_ctrl_shift_letters_are_app_shortcuts() {
         let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert_eq!(app_shortcut_letter(&KeyEvent::new(KeyCode::Char('G'), ctrl_shift)), Some('g'));
-        assert_eq!(app_shortcut_letter(&KeyEvent::new(KeyCode::Char('w'), ctrl_shift)), Some('w'));
-        assert_eq!(app_shortcut_letter(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)), None);
-        assert_eq!(app_shortcut_letter(&KeyEvent::new(KeyCode::Char('w'), ctrl_shift | KeyModifiers::ALT)), None);
-        assert_eq!(app_shortcut_letter(&KeyEvent::new(KeyCode::Enter, ctrl_shift)), None);
+        assert_eq!(ctrl_letter(&KeyEvent::new(KeyCode::Char('G'), ctrl_shift), true), Some('g'));
+        assert_eq!(ctrl_letter(&KeyEvent::new(KeyCode::Char('w'), ctrl_shift), true), Some('w'));
+        assert_eq!(ctrl_letter(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL), true), None);
+        assert_eq!(ctrl_letter(&KeyEvent::new(KeyCode::Char('w'), ctrl_shift | KeyModifiers::ALT), true), None);
+        assert_eq!(ctrl_letter(&KeyEvent::new(KeyCode::Enter, ctrl_shift), true), None);
+    }
+
+    fn app_without_processes() -> App {
+        let (app_events, _events) = std::sync::mpsc::channel();
+        let host = HostTerminalInfo {
+            foreground: alacritty_terminal::vte::ansi::Rgb { r: 255, g: 255, b: 255 },
+            background: alacritty_terminal::vte::ansi::Rgb { r: 0, g: 0, b: 0 },
+            supports_kitty_keyboard: true,
+        };
+        let claude_launch = ClaudeLaunch { settings_json: "{}".into(), socket_path: PathBuf::from("/tmp/unused.sock") };
+        App::new(host, app_events, claude_launch, Rect::new(0, 0, 160, 48), Path::new("/tmp"))
+    }
+
+    #[test]
+    fn plain_ctrl_g_opens_the_overview_but_other_ctrl_keys_reach_programs() {
+        let app = app_without_processes();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let ctrl_shift = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert_eq!(app.shortcut_command(&ctrl('g')), Some(Command::ShowOverview));
+        assert_eq!(app.shortcut_command(&ctrl_shift('g')), Some(Command::ShowOverview));
+        for passed_through in ['w', 't', 'n', 'b', 'c', 'r'] {
+            assert_eq!(app.shortcut_command(&ctrl(passed_through)), None, "Ctrl+{passed_through} must reach the program");
+        }
+        assert_eq!(app.shortcut_command(&ctrl_shift('t')), Some(Command::ToggleFocus));
     }
 }

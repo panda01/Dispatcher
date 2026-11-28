@@ -4,6 +4,97 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-11-27 20:35 EST: TODO.md shows finished work too
+
+**Why.** The user noted that much of the work was done but `TODO.md` didn't show it. The file had only ever listed the work still remaining.
+
+**Change:**
+- Added a "Done ✅" section: milestones 0, 1, 2 and 4, multiple shells, plain Ctrl+G, the overview selection fix, the name placeholder, the zshrc guard, and `git init`.
+- Ticked `git init` under "Optional" (the repo now has the user's two commits).
+- Each remaining item was checked against the source before being left open: persistence, tiles, ports, OSC 52, mouse forwarding, focus events, bell and help all still don't exist. The rustup PATH line still isn't in any shell profile.
+
+---
+
+## 2026-11-27 20:30 EST: Plannotator reviews added to TODO.md (planned only)
+
+**Why.** The user reviews claude's plans in Plannotator. While a plan waits for review, dispatcher shows the agent as ✓ DONE, because plannotator ends claude's turn and the decision comes back later as a prompt. The user asked for a "waiting for review" status, and whether plannotator's web UI could be shown inside dispatcher.
+
+**Findings:**
+- The plannotator plugin (v0.28.56, read-only look at its `hooks/hooks.json`) hooks `PermissionRequest` on `ExitPlanMode`, `PreToolUse` on `EnterPlanMode`, and `SessionStart` (compact).
+- Embedding its UI in a TUI isn't worth it: a terminal browser looks blocky, a screenshot is read-only, and a native rebuild would duplicate plannotator. Handing off to the browser is the honest TUI answer.
+
+**What was added to `TODO.md` (item 1b), nothing built:**
+1. confirm the real hook order first;
+2. a "▲ IN REVIEW" status that counts as waiting and clears when plannotator's decision arrives;
+3. a key or click that opens the review URL in the browser;
+4. end-to-end checks before unit tests.
+
+---
+
+## 2026-11-27 20:20 EST: Plain Ctrl+G opens the overview
+
+**Report.** "Sometimes when I press ctrl+g it gets into a mode where I can't do anything."
+
+**Diagnosis:**
+- The user's running dispatcher had `vi +1 /tmp/claude-501/claude-prompt-….md` as a child of the `forge-gym-management` claude.
+- Plain Ctrl+G is claude's "edit prompt in external editor", and with no `$EDITOR` set it falls back to vi.
+- The design labels the overview "ctrl-g", so plain Ctrl+G is what the user's hands press. Dispatcher only took Ctrl+Shift+G, so the key went through to claude.
+- I read the iTerm2 session's text through AppleScript (read-only) and confirmed vi's empty buffer was showing. The way out is Esc `:q!`.
+
+**Change (the user asked for it):**
+- `App::shortcut_command` treats plain Ctrl+G as `ShowOverview`; Ctrl+Shift+G still works.
+- The helper became `ctrl_letter(key, with_shift)`.
+- The key bar now reads "⌃G overview".
+- Trade-off: programs inside no longer receive Ctrl+G (claude's open-in-editor, nano's help, emacs's cancel). Every other Ctrl key still passes through.
+
+**Verified end to end first** (test tmux):
+- Ctrl+G sent as kitty `CSI 103;5u` (what iTerm2 sends) and as a legacy `^G`, from claude and from a shell, opened the overview each time, and no vi process started.
+- Ctrl+Shift+G still works, and Ctrl+W still deletes a word in claude.
+
+**Then a unit test:** `plain_ctrl_g_opens_the_overview_but_other_ctrl_keys_reach_programs`. 57 tests pass; clippy is clean.
+
+---
+
+## 2026-11-27 20:06 EST: Multiple shells next to an agent (accordion)
+
+**Why.** The user wanted several shells beside one agent (dev server, watcher, scratch shell) instead of exactly one. They picked layout option A (stacked in the side column) and the sizing rule "focused shell grows". The look follows the updated "Terminal + linked agent" artboard: an expanded running shell, an exited one collapsed to its last lines, per-shell headers, and a "+ terminal next to …" button.
+
+**What changed:**
+- `src/workspace.rs`: `linked_terminal` became `linked_terminals(agent)`, in creation order. `link()` no longer unlinks an agent's other shells; it moves a terminal between agents.
+- `src/ui/layout.rs`:
+  - `pane_areas` returns the side column.
+  - `side_stack(column, shells, expanded)` lays it out as an accordion: one expanded slot, the others collapsed to a header plus `COLLAPSED_LINES` (4), and the button row at the bottom. On short screens, collapsed blocks shrink to bare headers.
+  - `shell_pane_size(column, shells)` returns (columns, lines).
+- **Design decision: every shell of an agent keeps its PTY at the expanded size**, whichever shell is expanded. A collapsed shell only draws the tail of its screen (`render_terminal_tail` in `src/terminal_view.rs`, which ends at the last non-blank row). Moving focus therefore never resizes a PTY or makes a program redraw; sizes change only when a shell is added or removed. The agent's pane is unaffected.
+- `src/app.rs`:
+  - `PaneFocus::Shell(id)`, and an `expanded_shells` map (the last focused shell stays expanded while the agent has focus).
+  - `next_focus()` drives ⌃⇧T as a cycle: agent → shell 1 → … → agent.
+  - Unlinking or closing the focused shell returns focus to the agent.
+  - `Process.exited_at` drives "✕ exit 1 · 3m".
+- `src/spawn_spec.rs` / `src/pty_session.rs`: command shells start with a bright `$ <command>` line (`SpawnSpec.preface`), fed into the fresh emulator before the PTY reader starts, as every terminal in the canvas shows.
+- `src/ui/panes.rs`: draws the stack. A whole collapsed header is clickable to focus and expand it, while its buttons keep their own actions. `bars.rs`: the ⌃⇧T hint names the next stop ("focus terminal" / "focus zsh-2" / "focus agent"), a small deviation from the canvas's fixed "focus agent". `overview.rs`: agent rows list every shell (`↳ zsh ● · ls ✕ exit 1`).
+
+**Verified end to end first, as the user asked** (test tmux, 160×48). Agent alpha with three shells (zsh, zsh, `ls /definitely-missing`):
+- **Layout:** two collapsed blocks of 5 rows, the expanded `ls` showing its `$` line, error and "✕ exit 1 · 1s", and "+ terminal next to alpha".
+- **Focus never resizes:** `stty size` gave `34 60` in both zsh shells before and after a full ⌃⇧T cycle. Claude stayed 99 columns wide.
+- **Click and restart:** clicking the collapsed `ls` header expanded and focused it, and Enter re-ran it.
+- **Unlink:** unlinking the middle shell grew the others to `39 60`, and it showed as "not linked" in the strip.
+- **Overview:** the row showed `↳ zsh ● · ls ✕ exit 1`. Opening `ls` from the strip landed in alpha with `ls` expanded.
+- **Close:** × asked for confirmation, focus returned to the agent, and the process was gone. Quitting left nothing running.
+- **Startup:** release build, 8ms.
+
+**Then the unit tests** (6 new; 56 total pass; clippy `-D warnings` clean):
+- several shells per agent;
+- linking moves a shell;
+- one shell fills the column;
+- 3 shells → 34×60 whichever is expanded;
+- a short column collapses to headers;
+- the tail shows the newest lines without padding.
+
+Two first-run failures were test problems: a 20-column emulator that wrapped a 23-character line, and comparing `shell_pane_size`'s meaningless position. The second led to the function returning just (columns, lines). After that change, the app was rechecked: still `34 60`.
+
+---
+
 ## 2026-11-27 20:05 EST: TODO.md, with a plan for multiple shells per agent
 
 **Why.** The user wants several shells next to one agent, but asked for a plan only, plus a file tracking everything else that's still open.

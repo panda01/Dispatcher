@@ -1,5 +1,7 @@
 //! Draws an emulated terminal's visible grid into a ratatui buffer.
 
+use alacritty_terminal::Term;
+use alacritty_terminal::event::EventListener;
 use alacritty_terminal::term::cell::{Cell as GridCell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as GridColor, CursorShape, NamedColor};
@@ -7,8 +9,6 @@ use crossterm::cursor::SetCursorStyle;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
-
-use crate::pty_session::EmulatedTerminal;
 
 /// Where the focused program wants the cursor, and how it should look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,13 +19,34 @@ pub struct CursorPlacement {
 
 /// Draws the terminal's current view into `area`. Returns the cursor placement
 /// when the program shows a cursor inside the visible area.
-pub fn render_terminal(term: &EmulatedTerminal, area: Rect, buf: &mut Buffer) -> Option<CursorPlacement> {
+pub fn render_terminal<T: EventListener>(term: &Term<T>, area: Rect, buf: &mut Buffer) -> Option<CursorPlacement> {
+    draw_screen_rows(term, area, buf, 0);
+    let content = term.renderable_content();
+    let cursor = content.cursor;
+    let row = cursor.point.line.0 + content.display_offset as i32;
+    let column = cursor.point.column.0 as u16;
+    let visible = cursor.shape != CursorShape::Hidden && row >= 0 && (row as u16) < area.height && column < area.width;
+    visible.then(|| CursorPlacement {
+        position: Position::new(area.x + column, area.y + row as u16),
+        style: cursor_style(cursor.shape, term.cursor_style().blinking),
+    })
+}
+
+/// Draws only the newest output: the last `area.height` rows of the screen,
+/// ending at its last non-blank row. Used for collapsed shells; no cursor.
+pub fn render_terminal_tail<T: EventListener>(term: &Term<T>, area: Rect, buf: &mut Buffer) {
+    let last_row = last_content_row(term);
+    let first_row = (last_row + 1 - i32::from(area.height)).max(0);
+    draw_screen_rows(term, area, buf, first_row);
+}
+
+/// Draws screen rows `first_row..first_row + area.height` into `area`.
+fn draw_screen_rows<T: EventListener>(term: &Term<T>, area: Rect, buf: &mut Buffer, first_row: i32) {
     let content = term.renderable_content();
     let display_offset = content.display_offset as i32;
     let colors = content.colors;
-
     for indexed in content.display_iter {
-        let row = indexed.point.line.0 + display_offset;
+        let row = indexed.point.line.0 + display_offset - first_row;
         let column = indexed.point.column.0;
         if row < 0 || row as u16 >= area.height || column as u16 >= area.width {
             continue;
@@ -39,15 +60,20 @@ pub fn render_terminal(term: &EmulatedTerminal, area: Rect, buf: &mut Buffer) ->
         cell.set_symbol(&cell_symbol(grid_cell));
         cell.set_style(cell_style(grid_cell, colors));
     }
+}
 
-    let cursor = content.cursor;
-    let row = cursor.point.line.0 + display_offset;
-    let column = cursor.point.column.0 as u16;
-    let visible = cursor.shape != CursorShape::Hidden && row >= 0 && (row as u16) < area.height && column < area.width;
-    visible.then(|| CursorPlacement {
-        position: Position::new(area.x + column, area.y + row as u16),
-        style: cursor_style(cursor.shape, term.cursor_style().blinking),
-    })
+/// The lowest screen row with any text on it, or the cursor's row on a blank screen.
+fn last_content_row<T: EventListener>(term: &Term<T>) -> i32 {
+    let content = term.renderable_content();
+    let display_offset = content.display_offset as i32;
+    let cursor_row = content.cursor.point.line.0 + display_offset;
+    content
+        .display_iter
+        .filter(|indexed| !matches!(indexed.cell.c, ' ' | '\0'))
+        .map(|indexed| indexed.point.line.0 + display_offset)
+        .max()
+        .unwrap_or(cursor_row)
+        .max(0)
 }
 
 fn cell_symbol(cell: &GridCell) -> String {
@@ -130,7 +156,43 @@ fn cursor_style(shape: CursorShape, blinking: bool) -> SetCursorStyle {
 
 #[cfg(test)]
 mod tests {
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::Config;
+    use alacritty_terminal::term::test::TermSize;
+    use alacritty_terminal::vte::ansi::Processor;
+
     use super::*;
+
+    fn terminal_with_output(output: &str) -> Term<VoidListener> {
+        let mut term = Term::new(Config::default(), &TermSize::new(40, 10), VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, output.as_bytes());
+        term
+    }
+
+    fn rows(buf: &Buffer, area: Rect) -> Vec<String> {
+        (area.y..area.y + area.height)
+            .map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_tail_shows_the_newest_lines() {
+        let term = terminal_with_output("one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        render_terminal_tail(&term, area, &mut buf);
+        assert_eq!(rows(&buf, area), vec!["four", "five"]);
+    }
+
+    #[test]
+    fn a_short_tail_is_not_padded_with_stale_rows() {
+        let term = terminal_with_output("$ ls /nope\r\nls: /nope: No such file\r\n");
+        let area = Rect::new(0, 0, 30, 4);
+        let mut buf = Buffer::empty(area);
+        render_terminal_tail(&term, area, &mut buf);
+        assert_eq!(rows(&buf, area), vec!["$ ls /nope", "ls: /nope: No such file", "", ""]);
+    }
 
     #[test]
     fn named_ansi_colors_stay_palette_references() {

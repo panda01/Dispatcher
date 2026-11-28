@@ -36,6 +36,8 @@ pub struct SpawnSpec {
     pub env: HashMap<String, String>,
     /// The command as the user would recognise it (without the `env -u` wrapper).
     pub display_command: String,
+    /// Shown in the terminal before the program's own output (e.g. `$ npm run dev`).
+    pub preface: Option<String>,
 }
 
 impl SpawnSpec {
@@ -56,7 +58,10 @@ pub fn shell_spec(cwd: &Path, command: Option<&str>) -> Result<SpawnSpec> {
         None => vec!["-l".to_string()],
         Some(command) => vec!["-l".into(), "-c".into(), command.to_string()],
     };
-    Ok(build_spec(&shell, args, cwd, HashMap::new(), inherited_var_names()))
+    let mut spec = build_spec(&shell, args, cwd, HashMap::new(), inherited_var_names());
+    // As in the designs, a command terminal starts by showing what it runs.
+    spec.preface = command.map(|command| format!("\x1b[1;97m$ {command}\x1b[0m\r\n"));
+    Ok(spec)
 }
 
 /// The claude CLI with the given arguments.
@@ -101,7 +106,7 @@ fn build_spec(
     ]);
     env.extend(extra_env);
 
-    SpawnSpec { program: ENV_PROGRAM.to_string(), args, cwd: cwd.to_path_buf(), env, display_command }
+    SpawnSpec { program: ENV_PROGRAM.to_string(), args, cwd: cwd.to_path_buf(), env, display_command, preface: None }
 }
 
 #[cfg(test)]
