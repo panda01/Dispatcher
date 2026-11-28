@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
 use super::layout::pane_areas;
+use super::status::agent_badge;
 use super::{FrameRecord, PaneRegion, RowWriter, text_width, theme};
 use crate::app::{App, Command, PaneFocus, ProcessStatus};
 use crate::paths::display_path;
@@ -41,15 +42,15 @@ pub fn draw_terminal_view(app: &App, terminal_id: ItemId, body: Rect, buf: &mut 
     draw_process(app, terminal.id, areas.main, true, buf, record);
 }
 
-/// "api-refactor   claude · ~/code/shop-api        ↳ no terminal linked  + link terminal"
+/// "api-refactor   claude · ~/code/shop-api   ▲ NEEDS INPUT · 2m     ↳ no terminal linked  + link terminal"
 fn draw_agent_header(app: &App, agent: &Agent, offer_link: bool, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
     let mut row = RowWriter::new(buf, area);
     row.text(" ", theme::text());
     row.text(&agent.name, theme::bright_bold());
     row.text(&format!("   claude · {}", display_path(&agent.cwd)), theme::muted());
-    if let ProcessStatus::Exited(code) = app.process_status(agent.id) {
-        row.text(&format!("   {}", exit_label(code)), theme::error());
-    }
+    let badge = agent_badge(app, agent.id);
+    let elapsed = badge.elapsed.map(|elapsed| format!(" · {elapsed}")).unwrap_or_default();
+    row.text(&format!("   {} {}{elapsed}", badge.glyph, badge.label), badge.style);
     if offer_link {
         let hint = "↳ no terminal linked  ";
         let button = "+ link terminal ";
@@ -123,7 +124,7 @@ fn draw_process(app: &App, item: ItemId, area: Rect, focused: bool, buf: &mut Bu
 }
 
 /// "○ exited", "✕ exit 1" or "✕ stopped" (killed by a signal).
-pub fn exit_label(code: Option<i32>) -> String {
+fn exit_label(code: Option<i32>) -> String {
     match code {
         Some(0) => "○ exited".to_string(),
         Some(code) => format!("✕ exit {code}"),

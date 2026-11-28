@@ -13,7 +13,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
+use crate::agent_status::AgentActivity;
 use crate::app_event::{AppEvent, SessionId};
+use crate::claude_hooks::{SESSION_VAR, SOCKET_VAR};
 use crate::host_colors::HostTerminalInfo;
 use crate::input_encoding::{encode_key, encode_paste};
 use crate::logging::log;
@@ -54,7 +56,10 @@ pub enum View {
 pub enum Command {
     ShowOverview,
     Open(ItemId),
-    NextAgent,
+    /// Jump to the agent that has been waiting on the user the longest.
+    NextWaiting,
+    /// Hide the alert banner for this agent until it needs input again.
+    DismissAlert(ItemId),
     ToggleFocus,
     Focus(PaneFocus),
     NewAgent,
@@ -79,9 +84,21 @@ pub struct Process {
     started_at: Instant,
 }
 
+/// What every claude launch gets so its hooks reach this app.
+pub struct ClaudeLaunch {
+    /// The `--settings` JSON with dispatcher's hooks.
+    pub settings_json: String,
+    pub socket_path: PathBuf,
+}
+
 pub struct App {
     pub workspace: Workspace,
     pub processes: HashMap<ItemId, Process>,
+    /// What each running agent is doing, from its hooks.
+    pub activities: HashMap<ItemId, AgentActivity>,
+    /// Alerts the user dismissed, keyed by agent, valid while its status hasn't changed.
+    dismissed_alerts: HashMap<ItemId, Instant>,
+    claude_launch: ClaudeLaunch,
     pub view: View,
     pub prompt: Option<Prompt>,
     /// A message for the user (usually an error), shown until the next key press.
@@ -97,15 +114,26 @@ pub struct App {
     pane_regions: Vec<PaneRegion>,
     /// `DISPATCHER_LOG_KEYS=1` logs every key event, to diagnose what the host terminal sends.
     log_keys: bool,
+    /// `DISPATCHER_LOG_HOOKS=1` logs hook payloads (in the hook server) and window titles.
+    log_hooks: bool,
     pub should_quit: bool,
     pub fatal_error: Option<String>,
 }
 
 impl App {
-    pub fn new(host: HostTerminalInfo, app_events: Sender<AppEvent>, screen: Rect, launch_dir: &Path) -> Self {
+    pub fn new(
+        host: HostTerminalInfo,
+        app_events: Sender<AppEvent>,
+        claude_launch: ClaudeLaunch,
+        screen: Rect,
+        launch_dir: &Path,
+    ) -> Self {
         Self {
             workspace: Workspace::default(),
             processes: HashMap::new(),
+            activities: HashMap::new(),
+            dismissed_alerts: HashMap::new(),
+            claude_launch,
             view: View::Overview,
             prompt: None,
             notice: None,
@@ -119,6 +147,7 @@ impl App {
             click_targets: Vec::new(),
             pane_regions: Vec::new(),
             log_keys: std::env::var("DISPATCHER_LOG_KEYS").is_ok_and(|value| value == "1"),
+            log_hooks: std::env::var("DISPATCHER_LOG_HOOKS").is_ok_and(|value| value == "1"),
             should_quit: false,
             fatal_error: None,
         }
@@ -162,6 +191,20 @@ impl App {
                     }
                 }
             },
+            AppEvent::Title(session, title) => {
+                if self.log_hooks {
+                    log(format!("title from session {session}: {title:?}"));
+                }
+                if let Some(activity) = self.item_for_session(session).and_then(|agent| self.activities.get_mut(&agent)) {
+                    activity.apply_title(&title);
+                }
+            },
+            AppEvent::ClaudeHook(session, event) => {
+                // Hooks from a process that has since been replaced or closed are ignored.
+                if let Some(activity) = self.item_for_session(session).and_then(|agent| self.activities.get_mut(&agent)) {
+                    activity.apply(&event);
+                }
+            },
         }
     }
 
@@ -191,6 +234,40 @@ impl App {
         }
     }
 
+    /// Running agents that need the user, longest-waiting first.
+    pub fn waiting_agents(&self) -> Vec<ItemId> {
+        let mut waiting: Vec<(ItemId, Instant)> = self
+            .workspace
+            .agents
+            .iter()
+            .filter(|agent| matches!(self.process_status(agent.id), ProcessStatus::Running { .. }))
+            .filter_map(|agent| self.activities.get(&agent.id).filter(|activity| activity.needs_input()).map(|activity| (agent.id, activity.since)))
+            .collect();
+        waiting.sort_by_key(|(_, since)| *since);
+        waiting.into_iter().map(|(agent, _)| agent).collect()
+    }
+
+    /// The agent being viewed right now, if any.
+    pub fn viewed_agent(&self) -> Option<ItemId> {
+        match self.view {
+            View::Agent { agent, .. } => Some(agent),
+            _ => None,
+        }
+    }
+
+    /// Another agent that needs the user, for the alert banner (not shown in the overview).
+    pub fn alert(&self) -> Option<(ItemId, &AgentActivity)> {
+        if self.view == View::Overview {
+            return None;
+        }
+        let viewed = self.viewed_agent();
+        self.waiting_agents()
+            .into_iter()
+            .filter(|agent| Some(*agent) != viewed)
+            .filter_map(|agent| self.activities.get(&agent).map(|activity| (agent, activity)))
+            .find(|(agent, activity)| self.dismissed_alerts.get(agent) != Some(&activity.since))
+    }
+
     /// What the overview's selection points at: agents first, then terminals.
     pub fn selected_overview_item(&self) -> Option<ItemId> {
         self.overview_items().get(self.overview_selection).copied()
@@ -211,6 +288,11 @@ impl App {
     fn overview_items(&self) -> Vec<ItemId> {
         let agents = self.workspace.agents.iter().map(|agent| agent.id);
         agents.chain(self.workspace.terminals.iter().map(|terminal| terminal.id)).collect()
+    }
+
+    /// The agent or terminal whose current process is `session`.
+    fn item_for_session(&self, session: SessionId) -> Option<ItemId> {
+        self.processes.iter().find(|(_, process)| process.pty.id == session).map(|(item, _)| *item)
     }
 
     fn process_for_session(&mut self, session: SessionId) -> Option<&mut Process> {
@@ -258,7 +340,7 @@ impl App {
         let letter = app_shortcut_letter(key)?;
         match letter {
             'g' => Some(Command::ShowOverview),
-            'n' => Some(Command::NextAgent),
+            'n' => Some(Command::NextWaiting),
             't' => Some(Command::ToggleFocus),
             'b' => Some(Command::NewTerminal),
             'w' => self.focused_item().or_else(|| self.selected_overview_item()).map(Command::Close),
@@ -274,6 +356,8 @@ impl App {
                     self.run(Command::Open(item));
                 }
             },
+            KeyCode::Tab => self.run(Command::NextWaiting),
+            KeyCode::Char(digit @ '1'..='3') => self.quick_answer(digit),
             KeyCode::Char('n') => self.run(Command::NewAgent),
             KeyCode::Char('b') => self.run(Command::NewTerminal),
             KeyCode::Char('x') => {
@@ -352,13 +436,18 @@ impl App {
     fn run(&mut self, command: Command) {
         match command {
             Command::ShowOverview => {
-                if let Some(item) = self.focused_item() {
+                if let Some(item) = self.viewed_agent().or(self.focused_item()) {
                     self.select_in_overview(item);
                 }
                 self.view = View::Overview;
             },
             Command::Open(item) => self.open(item),
-            Command::NextAgent => self.open_next_agent(),
+            Command::NextWaiting => self.open_next_waiting(),
+            Command::DismissAlert(agent) => {
+                if let Some(activity) = self.activities.get(&agent) {
+                    self.dismissed_alerts.insert(agent, activity.since);
+                }
+            },
             Command::ToggleFocus => {
                 if let View::Agent { agent, focus } = self.view
                     && self.workspace.linked_terminal(agent).is_some()
@@ -405,25 +494,36 @@ impl App {
         }
     }
 
-    fn open_next_agent(&mut self) {
-        let agents: Vec<ItemId> = self.workspace.agents.iter().map(|agent| agent.id).collect();
-        if agents.is_empty() {
-            self.notice = Some("no agents yet: press n in the overview to start one".into());
-            return;
+    fn open_next_waiting(&mut self) {
+        let viewed = self.viewed_agent();
+        match self.waiting_agents().into_iter().find(|agent| Some(*agent) != viewed) {
+            Some(agent) => {
+                self.select_in_overview(agent);
+                self.open(agent);
+            },
+            None => self.notice = Some("no other agent is waiting on you".into()),
         }
-        let current = match self.view {
-            View::Agent { agent, .. } => agents.iter().position(|id| *id == agent),
-            _ => None,
+    }
+
+    /// Answers the selected agent's permission prompt from the overview by
+    /// sending the digit, exactly as if it was typed in its pane.
+    fn quick_answer(&mut self, digit: char) {
+        let Some(agent) = self.selected_overview_item().filter(|item| self.workspace.agent(*item).is_some()) else {
+            self.notice = Some("select an agent to answer".into());
+            return;
         };
-        let next = current.map_or(0, |index| (index + 1) % agents.len());
-        self.open(agents[next]);
+        let waiting = self.activities.get(&agent).is_some_and(AgentActivity::needs_input);
+        let Some(process) = self.processes.get(&agent).filter(|process| waiting && process.pty.is_running()) else {
+            let name = self.workspace.agent(agent).map(|agent| agent.name.clone()).unwrap_or_default();
+            self.notice = Some(format!("{name} isn't waiting on you"));
+            return;
+        };
+        if let Some(bytes) = encode_key(&KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE), process.pty.mode()) {
+            process.pty.write(bytes);
+        }
     }
 
     fn select_in_overview(&mut self, item: ItemId) {
-        let item = match self.view {
-            View::Agent { agent, .. } => agent,
-            _ => item,
-        };
         if let Some(index) = self.overview_items().iter().position(|id| *id == item) {
             self.overview_selection = index;
         }
@@ -577,6 +677,13 @@ impl App {
         }
     }
 
+    /// The name a new agent gets when its name field is left empty: its folder's
+    /// name, made unique. `None` while the directory field isn't an existing folder.
+    pub fn default_agent_name(&self, directory_input: &str) -> Option<String> {
+        let cwd = resolve_directory(directory_input, &self.launch_dir).ok()?;
+        Some(self.workspace.unique_agent_name(&directory_name(&cwd)))
+    }
+
     fn create_agent(&mut self, form: &NewAgentForm) -> Result<()> {
         let cwd = resolve_directory(form.directory.text(), &self.launch_dir)?;
         let typed_name = form.name.text().trim();
@@ -610,6 +717,8 @@ impl App {
             ConfirmAction::CloseAgent(agent) => {
                 // Dropping the process stops it in the background.
                 self.processes.remove(&agent);
+                self.activities.remove(&agent);
+                self.dismissed_alerts.remove(&agent);
                 self.workspace.remove_agent(agent);
                 if matches!(self.view, View::Agent { agent: shown, .. } if shown == agent) {
                     self.view = View::Overview;
@@ -635,19 +744,28 @@ impl App {
 
     /// Starts (or restarts) the process behind an agent or terminal.
     fn start_process(&mut self, item: ItemId) -> Result<()> {
-        let spec = self.spawn_spec_for(item)?;
+        let session = self.next_session_id + 1;
+        let spec = self.spawn_spec_for(item, session)?;
         let size = self.pane_size_for(item);
-        self.next_session_id += 1;
         log(format!("starting {}", spec.describe()));
-        let pty = PtySession::spawn(self.next_session_id, &spec, size, self.app_events.clone())?;
+        let pty = PtySession::spawn(session, &spec, size, self.app_events.clone())?;
+        self.next_session_id = session;
         // Replacing an old process drops it, which stops it in the background.
         self.processes.insert(item, Process { pty, started_at: Instant::now() });
+        if self.workspace.agent(item).is_some() {
+            self.activities.insert(item, AgentActivity::starting());
+        }
         Ok(())
     }
 
-    fn spawn_spec_for(&self, item: ItemId) -> Result<SpawnSpec> {
+    fn spawn_spec_for(&self, item: ItemId, session: SessionId) -> Result<SpawnSpec> {
         if let Some(agent) = self.workspace.agent(item) {
-            return Ok(claude_spec(&agent.cwd, vec!["--name".into(), agent.name.clone()], HashMap::new()));
+            let args = vec!["--name".into(), agent.name.clone(), "--settings".into(), self.claude_launch.settings_json.clone()];
+            let hook_env = HashMap::from([
+                (SOCKET_VAR.to_string(), self.claude_launch.socket_path.display().to_string()),
+                (SESSION_VAR.to_string(), session.to_string()),
+            ]);
+            return Ok(claude_spec(&agent.cwd, args, hook_env));
         }
         let terminal = self.workspace.terminal(item).ok_or_else(|| anyhow::anyhow!("item {item} no longer exists"))?;
         shell_spec(&terminal.cwd, terminal.command.as_deref())

@@ -5,8 +5,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 
+use super::status::agent_badge;
 use super::{FrameRecord, RowWriter, text_width, theme};
-use crate::app::{App, Command, ProcessStatus, View};
+use crate::app::{App, Command, PaneFocus, ProcessStatus, View};
 use crate::prompt::{AgentField, Prompt, PromptKind, TerminalField, TextField};
 use crate::terminal_view::CursorPlacement;
 
@@ -17,26 +18,57 @@ pub fn draw_tab_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameR
     let tab = row.text(" overview ", style);
     record.click(tab, Command::ShowOverview);
 
-    let active_agent = match app.view {
-        View::Agent { agent, .. } => Some(agent),
-        _ => None,
-    };
+    let active_agent = app.viewed_agent();
     for agent in &app.workspace.agents {
         row.text("│", Style::new().fg(theme::BORDER));
         let active = active_agent == Some(agent.id);
         let base = if active { theme::panel() } else { Style::new() };
-        let exited = matches!(app.process_status(agent.id), ProcessStatus::Exited(_));
-        let name_style = match (active, exited) {
+        let badge = agent_badge(app, agent.id);
+        let finished = badge.glyph == "✓" || matches!(app.process_status(agent.id), ProcessStatus::Exited(_));
+        let name_style = match (active, finished) {
             (true, _) => theme::bright_bold(),
             (false, true) => theme::muted(),
             (false, false) => theme::text(),
         };
-        let name = row.text(&format!(" {} ", agent.name), base.patch(name_style));
-        record.click(name, Command::Open(agent.id));
+        let start = row.text(&format!(" {} ", badge.glyph), base.patch(badge.style));
+        let name = row.text(&format!("{} ", agent.name), base.patch(name_style));
+        record.click(Rect { width: name.x + name.width - start.x, ..start }, Command::Open(agent.id));
         let close = row.text("× ", base.patch(theme::muted()));
         record.click(close, Command::Close(agent.id));
     }
     row.text("│", Style::new().fg(theme::BORDER));
+
+    // "▲ 2 waiting" (or "1 more waiting" while looking at a waiting agent) jumps to the next one.
+    let waiting = app.waiting_agents();
+    let viewing_a_waiting_agent = app.viewed_agent().is_some_and(|agent| waiting.contains(&agent));
+    let others = waiting.len() - usize::from(viewing_a_waiting_agent);
+    if others > 0 {
+        let label = if viewing_a_waiting_agent { format!(" ▲ {others} more waiting ") } else { format!(" ▲ {others} waiting ") };
+        row.align_right(text_width(&label) + 1);
+        let badge = row.text(&label, theme::on_alert());
+        record.click(badge, Command::NextWaiting);
+    }
+}
+
+/// "▲ api-refactor needs input   Allow this edit to src/routes.ts?   ⌃⇧N or click to jump there  ×"
+/// Shown in place of the key hints, so the panes never change size when an alert comes and goes.
+fn draw_alert_banner(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) -> bool {
+    let Some((agent, activity)) = app.alert() else { return false };
+    let Some(name) = app.workspace.agent(agent).map(|agent| agent.name.as_str()) else { return false };
+    let style = theme::on_alert();
+    let mut row = RowWriter::filled(buf, area, style);
+    row.text(&format!(" ▲ {name} needs input   "), style);
+    if let Some(question) = &activity.attention {
+        row.text(question, style.remove_modifier(ratatui::style::Modifier::BOLD));
+    }
+    let jump = "⌃⇧N or click to jump there   ";
+    let dismiss = " × ";
+    row.align_right(text_width(jump) + text_width(dismiss));
+    row.text(jump, style.remove_modifier(ratatui::style::Modifier::BOLD));
+    let dismiss_area = row.text(dismiss, style);
+    record.click(area, Command::Open(agent));
+    record.click(dismiss_area, Command::DismissAlert(agent));
+    true
 }
 
 /// (key, what it does, what clicking the hint runs)
@@ -48,11 +80,16 @@ pub fn draw_key_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameR
         row.text(&format!(" {notice}"), theme::panel().patch(theme::error()));
         return;
     }
+    if draw_alert_banner(app, area, buf, record) {
+        return;
+    }
     let selected = app.selected_overview_item();
     let (left, right): (Vec<KeyHint>, Vec<KeyHint>) = match app.view {
         View::Overview => (
             vec![
                 ("enter", "open", selected.map(Command::Open)),
+                ("tab", "next waiting", Some(Command::NextWaiting)),
+                ("1-3", "quick answer", None),
                 ("n", "+ agent", Some(Command::NewAgent)),
                 ("b", "+ terminal", Some(Command::NewTerminal)),
                 ("x", "close", selected.map(Command::Close)),
@@ -61,9 +98,9 @@ pub fn draw_key_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameR
             vec![("q", "quit", Some(Command::Quit))],
         ),
         View::Agent { agent, focus } => {
-            let mut left = vec![("⌃⇧G", "overview", Some(Command::ShowOverview)), ("⌃⇧N", "next agent", Some(Command::NextAgent))];
+            let mut left = vec![("⌃⇧G", "overview", Some(Command::ShowOverview)), ("⌃⇧N", "next waiting", Some(Command::NextWaiting))];
             if app.workspace.linked_terminal(agent).is_some() {
-                let label = if focus == crate::app::PaneFocus::Main { "focus terminal" } else { "focus agent" };
+                let label = if focus == PaneFocus::Main { "focus terminal" } else { "focus agent" };
                 left.push(("⌃⇧T", label, Some(Command::ToggleFocus)));
             }
             left.push(("⌃⇧B", "+ terminal", Some(Command::NewTerminal)));
@@ -72,7 +109,7 @@ pub fn draw_key_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameR
         View::Terminal { terminal } => (
             vec![
                 ("⌃⇧G", "overview", Some(Command::ShowOverview)),
-                ("⌃⇧N", "next agent", Some(Command::NextAgent)),
+                ("⌃⇧N", "next waiting", Some(Command::NextWaiting)),
                 ("⌃⇧B", "+ terminal", Some(Command::NewTerminal)),
             ],
             vec![("⌃⇧W", "close", Some(Command::Close(terminal)))],
@@ -98,7 +135,7 @@ fn write_hints(row: &mut RowWriter, hints: &[KeyHint], base: Style, record: &mut
     }
 }
 
-pub fn draw_prompt_bar(prompt: &Prompt, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
+pub fn draw_prompt_bar(app: &App, prompt: &Prompt, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
     let base = theme::panel();
     let mut row = RowWriter::filled(buf, area, base);
     let label = |focused: bool| base.patch(if focused { Style::new().fg(theme::BRIGHT) } else { theme::muted() });
@@ -108,7 +145,10 @@ pub fn draw_prompt_bar(prompt: &Prompt, area: Rect, buf: &mut Buffer, record: &m
             row.text(" new agent   ", base.patch(theme::muted()));
             let name_focused = form.focus == AgentField::Name;
             row.text("name › ", label(name_focused));
-            write_field(&mut row, &form.name, name_focused, "folder name", &mut cursor);
+            // The placeholder is the name the agent will get if this stays empty.
+            let default_name = app.default_agent_name(form.directory.text());
+            let placeholder = default_name.as_deref().unwrap_or("name of the folder");
+            write_field(&mut row, &form.name, name_focused, placeholder, &mut cursor);
             row.text("    ", base);
             let directory_focused = form.focus == AgentField::Directory;
             row.text("in › ", label(directory_focused));

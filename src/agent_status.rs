@@ -1,0 +1,275 @@
+//! What each claude agent is doing, derived from its hook events.
+
+use std::path::Path;
+use std::time::Instant;
+
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentStatus {
+    /// Launched; claude hasn't reported in yet.
+    Starting,
+    /// At the prompt with nothing asked yet.
+    Idle,
+    Working,
+    /// A permission prompt, or claude asked the user something.
+    NeedsInput,
+    Done,
+    /// The turn ended with an API error.
+    Failed,
+}
+
+/// A claude hook event, reduced to what dispatcher needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HookEvent {
+    SessionStart,
+    UserPromptSubmit,
+    ToolUse,
+    PermissionRequest { question: String },
+    /// `notification_type` with its message.
+    Notification { kind: String, message: String },
+    Stop { last_message: String },
+    StopFailure { error: String },
+    SessionEnd,
+    Other(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentActivity {
+    pub status: AgentStatus,
+    pub since: Instant,
+    /// What the agent is waiting on, e.g. "Allow this edit to src/routes.ts?".
+    pub attention: Option<String>,
+}
+
+impl AgentActivity {
+    pub fn starting() -> Self {
+        Self { status: AgentStatus::Starting, since: Instant::now(), attention: None }
+    }
+
+    /// Applies a hook event. `since` only moves when the status actually changes,
+    /// so "working · 6m" counts from the start of the work, not the latest tool call.
+    pub fn apply(&mut self, event: &HookEvent) {
+        let Some((status, attention)) = transition(event) else { return };
+        if status != self.status {
+            self.since = Instant::now();
+        }
+        self.status = status;
+        self.attention = attention;
+    }
+
+    pub fn needs_input(&self) -> bool {
+        self.status == AgentStatus::NeedsInput
+    }
+
+    /// Claude fires no hook when the user interrupts a turn with Esc, but its
+    /// window title goes back to "✳ name" (it shows a spinner while working).
+    /// A Stop hook arriving afterwards still wins.
+    pub fn apply_title(&mut self, title: &str) {
+        if self.status == AgentStatus::Working && title_shows_idle(title) {
+            self.status = AgentStatus::Idle;
+            self.since = Instant::now();
+            self.attention = None;
+        }
+    }
+}
+
+/// "✳ api-refactor" while claude waits at its prompt; "◐ api-refactor" (spinning) while it works.
+fn title_shows_idle(title: &str) -> bool {
+    title.trim_start().starts_with('✳')
+}
+
+/// The status a hook event moves an agent to, or `None` if it changes nothing.
+fn transition(event: &HookEvent) -> Option<(AgentStatus, Option<String>)> {
+    match event {
+        HookEvent::SessionStart => Some((AgentStatus::Idle, None)),
+        HookEvent::UserPromptSubmit | HookEvent::ToolUse => Some((AgentStatus::Working, None)),
+        HookEvent::PermissionRequest { question } => Some((AgentStatus::NeedsInput, Some(question.clone()))),
+        HookEvent::Notification { kind, message } if kind == "elicitation_dialog" => {
+            Some((AgentStatus::NeedsInput, Some(message.clone())))
+        },
+        HookEvent::Stop { last_message } => match final_question(last_message) {
+            Some(question) => Some((AgentStatus::NeedsInput, Some(question))),
+            None => Some((AgentStatus::Done, None)),
+        },
+        HookEvent::StopFailure { error } => Some((AgentStatus::Failed, Some(error.clone()))),
+        // permission_prompt repeats PermissionRequest ~6s later; idle_prompt is a 60s reminder.
+        HookEvent::Notification { .. } | HookEvent::SessionEnd | HookEvent::Other(_) => None,
+    }
+}
+
+/// The last line of claude's reply, if it's a question for the user.
+fn final_question(message: &str) -> Option<String> {
+    let last_line = message.lines().map(str::trim).rfind(|line| !line.is_empty())?;
+    let cleaned = last_line.trim_matches(|c: char| c == '*' || c == '_' || c == '`').trim();
+    cleaned.ends_with('?').then(|| cleaned.to_string())
+}
+
+/// Parses the JSON a hook receives on stdin.
+pub fn parse_hook_payload(payload: &str) -> anyhow::Result<HookEvent> {
+    let json: Value = serde_json::from_str(payload)?;
+    let field = |name: &str| json.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+    let event_name = field("hook_event_name");
+    Ok(match event_name.as_str() {
+        "SessionStart" => HookEvent::SessionStart,
+        "UserPromptSubmit" => HookEvent::UserPromptSubmit,
+        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => HookEvent::ToolUse,
+        "PermissionRequest" => {
+            let cwd = field("cwd");
+            let question = permission_question(&field("tool_name"), json.get("tool_input"), Path::new(&cwd));
+            HookEvent::PermissionRequest { question }
+        },
+        "Notification" => HookEvent::Notification { kind: field("notification_type"), message: field("message") },
+        "Stop" => HookEvent::Stop { last_message: field("last_assistant_message") },
+        "StopFailure" => {
+            let error = ["error", "error_message", "message"].iter().map(|name| field(name)).find(|text| !text.is_empty());
+            HookEvent::StopFailure { error: error.unwrap_or_else(|| "the turn failed with an API error".to_string()) }
+        },
+        "SessionEnd" => HookEvent::SessionEnd,
+        _ => HookEvent::Other(event_name),
+    })
+}
+
+/// "Allow this edit to src/routes.ts?" from a permission request's tool and input.
+fn permission_question(tool_name: &str, tool_input: Option<&Value>, cwd: &Path) -> String {
+    let input = |name: &str| tool_input.and_then(|input| input.get(name)).and_then(Value::as_str).unwrap_or_default();
+    let relative = |path: &str| {
+        let path = Path::new(path);
+        path.strip_prefix(cwd).unwrap_or(path).display().to_string()
+    };
+    match tool_name {
+        "Edit" | "MultiEdit" => format!("Allow this edit to {}?", relative(input("file_path"))),
+        "Write" => format!("Allow writing {}?", relative(input("file_path"))),
+        "NotebookEdit" => format!("Allow this edit to {}?", relative(input("notebook_path"))),
+        "Bash" => format!("Allow running `{}`?", shorten(input("command"), 60)),
+        "WebFetch" => format!("Allow fetching {}?", input("url")),
+        "" => "Allow this action?".to_string(),
+        other => format!("Allow {other}?"),
+    }
+}
+
+fn shorten(text: &str, max_chars: usize) -> String {
+    let first_line = text.lines().next().unwrap_or_default();
+    if first_line.chars().count() <= max_chars && !text.contains('\n') {
+        return first_line.to_string();
+    }
+    let kept: String = first_line.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn activity_after(events: &[&str]) -> AgentActivity {
+        let mut activity = AgentActivity::starting();
+        for payload in events {
+            activity.apply(&parse_hook_payload(payload).unwrap());
+        }
+        activity
+    }
+
+    #[test]
+    fn a_turn_goes_idle_working_done() {
+        let activity = activity_after(&[r#"{"hook_event_name":"SessionStart","source":"startup"}"#]);
+        assert_eq!(activity.status, AgentStatus::Idle);
+        let activity = activity_after(&[
+            r#"{"hook_event_name":"SessionStart"}"#,
+            r#"{"hook_event_name":"UserPromptSubmit","prompt":"hi"}"#,
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Read"}"#,
+        ]);
+        assert_eq!(activity.status, AgentStatus::Working);
+        let activity = activity_after(&[
+            r#"{"hook_event_name":"UserPromptSubmit"}"#,
+            r#"{"hook_event_name":"Stop","last_assistant_message":"All done.\n\nChangelog written."}"#,
+        ]);
+        assert_eq!(activity.status, AgentStatus::Done);
+        assert_eq!(activity.attention, None);
+    }
+
+    #[test]
+    fn permission_requests_need_input_with_a_readable_question() {
+        let activity = activity_after(&[
+            r#"{"hook_event_name":"PermissionRequest","cwd":"/code/shop","tool_name":"Edit","tool_input":{"file_path":"/code/shop/src/routes.ts"}}"#,
+        ]);
+        assert_eq!(activity.status, AgentStatus::NeedsInput);
+        assert_eq!(activity.attention.as_deref(), Some("Allow this edit to src/routes.ts?"));
+        let bash = activity_after(&[r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}"#]);
+        assert_eq!(bash.attention.as_deref(), Some("Allow running `rm -rf build`?"));
+    }
+
+    #[test]
+    fn a_reply_ending_in_a_question_needs_input() {
+        let activity = activity_after(&[
+            r#"{"hook_event_name":"Stop","last_assistant_message":"Both jest and vitest are configured.\n\n**Which test runner should I use?**\n"}"#,
+        ]);
+        assert_eq!(activity.status, AgentStatus::NeedsInput);
+        assert_eq!(activity.attention.as_deref(), Some("Which test runner should I use?"));
+    }
+
+    #[test]
+    fn tool_use_after_a_permission_prompt_means_working_again() {
+        let activity = activity_after(&[
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+            r#"{"hook_event_name":"PostToolUse","tool_name":"Bash"}"#,
+        ]);
+        assert_eq!(activity.status, AgentStatus::Working);
+        assert_eq!(activity.attention, None);
+    }
+
+    #[test]
+    fn reminder_notifications_change_nothing() {
+        let activity = activity_after(&[
+            r#"{"hook_event_name":"Stop","last_assistant_message":"Done."}"#,
+            r#"{"hook_event_name":"Notification","notification_type":"idle_prompt","message":"Claude is waiting"}"#,
+        ]);
+        assert_eq!(activity.status, AgentStatus::Done);
+    }
+
+    #[test]
+    fn elicitation_dialogs_need_input() {
+        let activity = activity_after(&[
+            r#"{"hook_event_name":"Notification","notification_type":"elicitation_dialog","message":"Pick a database"}"#,
+        ]);
+        assert_eq!(activity.status, AgentStatus::NeedsInput);
+        assert_eq!(activity.attention.as_deref(), Some("Pick a database"));
+    }
+
+    #[test]
+    fn status_time_only_resets_when_the_status_changes() {
+        let mut activity = AgentActivity::starting();
+        activity.apply(&HookEvent::UserPromptSubmit);
+        let started_working = activity.since;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        activity.apply(&HookEvent::ToolUse);
+        assert_eq!(activity.since, started_working);
+    }
+
+    #[test]
+    fn an_idle_title_ends_an_interrupted_turn() {
+        let mut activity = AgentActivity::starting();
+        activity.apply(&HookEvent::UserPromptSubmit);
+        activity.apply_title("◐ gamma");
+        assert_eq!(activity.status, AgentStatus::Working);
+        activity.apply_title("✳ gamma");
+        assert_eq!(activity.status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn an_idle_title_does_not_hide_a_question_or_a_finished_turn() {
+        let mut activity = AgentActivity::starting();
+        activity.apply(&HookEvent::Stop { last_message: "Should I continue?".into() });
+        activity.apply_title("✳ gamma");
+        assert_eq!(activity.status, AgentStatus::NeedsInput);
+        activity.apply(&HookEvent::Stop { last_message: "Done.".into() });
+        activity.apply_title("✳ gamma");
+        assert_eq!(activity.status, AgentStatus::Done);
+    }
+
+    #[test]
+    fn long_commands_are_shortened() {
+        assert_eq!(shorten("echo hi", 60), "echo hi");
+        assert_eq!(shorten("line one\nline two", 60), "line one…");
+        assert_eq!(shorten(&"x".repeat(80), 10), format!("{}…", "x".repeat(9)));
+    }
+}

@@ -39,9 +39,14 @@ pub struct Workspace {
 impl Workspace {
     pub fn add_agent(&mut self, name: &str, cwd: &Path) -> ItemId {
         let id = self.allocate_id();
-        let name = unique_name(name, self.agents.iter().map(|agent| agent.name.as_str()));
+        let name = self.unique_agent_name(name);
         self.agents.push(Agent { id, name, cwd: cwd.to_path_buf() });
         id
+    }
+
+    /// The name an agent called `base` would actually get (`api`, or `api-2` if taken).
+    pub fn unique_agent_name(&self, base: &str) -> String {
+        unique_name(base, self.agents.iter().map(|agent| agent.name.as_str()))
     }
 
     /// Adds a terminal, optionally linked to `link_to` (which then loses any previous terminal).
@@ -191,6 +196,16 @@ mod tests {
         assert!(workspace.agent(agent).is_none());
         assert_eq!(workspace.terminal(terminal).unwrap().linked_agent, None);
         assert_eq!(workspace.kind_of(terminal), Some(ItemKind::Terminal));
+    }
+
+    #[test]
+    fn the_previewed_agent_name_is_the_one_it_gets() {
+        let mut workspace = Workspace::default();
+        assert_eq!(workspace.unique_agent_name("dispatcher"), "dispatcher");
+        workspace.add_agent("dispatcher", Path::new("/tmp"));
+        assert_eq!(workspace.unique_agent_name("dispatcher"), "dispatcher-2");
+        let second = workspace.add_agent("dispatcher", Path::new("/tmp"));
+        assert_eq!(workspace.agent(second).unwrap().name, "dispatcher-2");
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod theme;
 mod bars;
 mod overview;
 mod panes;
+mod status;
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -58,7 +59,7 @@ pub fn draw(app: &App, frame: &mut Frame) -> FrameRecord {
         View::Terminal { terminal } => panes::draw_terminal_view(app, terminal, areas.body, buf, &mut record),
     }
     match &app.prompt {
-        Some(prompt) => bars::draw_prompt_bar(prompt, areas.bottom_bar, buf, &mut record),
+        Some(prompt) => bars::draw_prompt_bar(app, prompt, areas.bottom_bar, buf, &mut record),
         None => bars::draw_key_bar(app, areas.bottom_bar, buf, &mut record),
     }
     record

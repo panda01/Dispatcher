@@ -1,5 +1,7 @@
+mod agent_status;
 mod app;
 mod app_event;
+mod claude_hooks;
 mod host_colors;
 mod host_terminal;
 mod input_encoding;
@@ -24,7 +26,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 
-use crate::app::App;
+use crate::app::{App, ClaudeLaunch};
 use crate::app_event::AppEvent;
 use crate::logging::log;
 
@@ -38,6 +40,9 @@ const MAX_EVENTS_PER_FRAME: usize = 2048;
 type HostTerminal = Terminal<CrosstermBackend<std::io::Stdout>>;
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("hook") {
+        return claude_hooks::run_hook_client();
+    }
     let launched_at = Instant::now();
     match run(launched_at) {
         Ok(()) => ExitCode::SUCCESS,
@@ -68,9 +73,15 @@ fn run_ui(launched_at: Instant, host: host_colors::HostTerminalInfo, cwd: &std::
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout())).context("starting ratatui")?;
     let (app_events, events) = mpsc::channel();
     spawn_input_thread(app_events.clone());
+    let hook_server = claude_hooks::start_hook_server(app_events.clone())?;
+    let dispatcher_exe = std::env::current_exe().context("finding dispatcher's own executable for claude's hooks")?;
+    let claude_launch = ClaudeLaunch {
+        settings_json: claude_hooks::hook_settings_json(&dispatcher_exe),
+        socket_path: hook_server.socket_path.clone(),
+    };
 
     let size = terminal.size().context("reading the terminal size")?;
-    let mut app = App::new(host, app_events, Rect::new(0, 0, size.width, size.height), cwd);
+    let mut app = App::new(host, app_events, claude_launch, Rect::new(0, 0, size.width, size.height), cwd);
     let result = run_event_loop(&mut terminal, &mut app, events, launched_at);
     app.shutdown();
     result?;

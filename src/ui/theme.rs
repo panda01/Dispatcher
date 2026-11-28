@@ -9,8 +9,14 @@ pub const MUTED: Color = Color::Rgb(0x8a, 0x93, 0xa0);
 pub const BRIGHT: Color = Color::Rgb(0xff, 0xff, 0xff);
 pub const BORDER: Color = Color::Rgb(0x2a, 0x2f, 0x38);
 pub const PANEL: Color = Color::Rgb(0x1c, 0x21, 0x29);
+/// The overview's selected agent or terminal. Lighter than PANEL so it stands
+/// out on any dark background (PANEL alone nearly vanishes on #15191e).
+pub const SELECTED: Color = Color::Rgb(0x34, 0x40, 0x4f);
 pub const WORKING: Color = Color::Rgb(0x6a, 0xa9, 0xff);
 pub const ERROR: Color = Color::Rgb(0xff, 0x8a, 0x7a);
+/// "Needs input": the design's alert color, with dark text when used as a background.
+pub const ALERT: Color = Color::Rgb(0xf2, 0xb8, 0x4b);
+pub const ON_ALERT: Color = Color::Rgb(0x0e, 0x10, 0x13);
 
 pub fn text() -> Style {
     Style::new().fg(TEXT)
@@ -28,10 +34,23 @@ pub fn panel() -> Style {
     Style::new().bg(PANEL)
 }
 
+pub fn selected() -> Style {
+    Style::new().bg(SELECTED)
+}
+
 pub fn error() -> Style {
     Style::new().fg(ERROR)
 }
 
 pub fn working() -> Style {
     Style::new().fg(WORKING)
+}
+
+pub fn alert() -> Style {
+    Style::new().fg(ALERT).add_modifier(Modifier::BOLD)
+}
+
+/// Dark bold text on the alert color: the waiting badge, banner and needs-input headers.
+pub fn on_alert() -> Style {
+    Style::new().fg(ON_ALERT).bg(ALERT).add_modifier(Modifier::BOLD)
 }

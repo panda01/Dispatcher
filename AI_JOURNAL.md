@@ -4,6 +4,93 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-11-27 20:05 EST: TODO.md, with a plan for multiple shells per agent
+
+**Why.** The user wants several shells next to one agent, but asked for a plan only, plus a file tracking everything else that's still open.
+
+**What happened:**
+- I'd started the change in `src/workspace.rs` and `src/ui/layout.rs`. The user then said not to build it yet, so both files were restored exactly as they were.
+- `cargo test` (50 pass), clippy and the release build were rerun clean, so there's no net code change.
+
+**Added `TODO.md`:**
+- The multiple-shells plan: three layouts (stacked in the side column, recommended; tabs in the side pane; a drawer under the agent), a file-by-file build path for the stacked option, and its verification steps.
+- Milestones 3, 5 and 6.
+- Decisions waiting on the user (banner placement, plain-Ctrl shortcuts), known limits, and optional setup.
+
+---
+
+## 2026-11-27 19:55 EST: Overview selection was invisible on the user's theme
+
+**Report.** "I can't seem to select a terminal or an agent" in the overview.
+
+**Diagnosis:**
+- The user's iTerm2 sessions in the log (identified by `kitty keyboard true`) show their keys arriving normally.
+- In the test rig, Up/Down did move the selection and clicking rows did open them, so the logic was fine.
+- The cause was contrast. The selection background was the design's panel color `#1c2129`, and iTerm2 reports the user's background as `#15191e`, so the highlight was practically invisible. A selected terminal in the TERMINALS strip had no other marker.
+
+**Fix:**
+- A new `theme::SELECTED` (`#34404f`) background is used for the overview selection, so it stands out on any dark theme.
+- A selected terminal now also gets the `›` marker and a bright name, like agents.
+- Verified in the test rig through the escape codes, which show the new background moving from the agent row to the terminal.
+
+---
+
+## 2026-11-27 19:45 EST: The new-agent name placeholder shows the real name
+
+**Why.** The user found the "folder name" placeholder confusing. It read as if a folder name had to be typed, when it actually meant "left empty, the agent is named after its folder".
+
+**Change.** The placeholder is now the exact name the agent will get, computed live from the directory field: `dispatcher` for `~/Projects/dispatcher`, `tmp` for `/tmp`, and `dispatcher-2` if that name is taken. When the field isn't an existing folder yet, it reads "name of the folder".
+- `App::default_agent_name` computes it.
+- `Workspace::unique_agent_name` is shared with `add_agent`, so the preview and the real name can't drift apart.
+
+**Verified** in the test tmux for all four cases, and the tabs came out as `dispatcher` and `dispatcher-2`. 50 unit tests pass; clippy is clean.
+
+---
+
+## 2026-11-27 19:32 EST: Milestone 4, claude status through hooks
+
+**Why now.** The user asked to do milestone 4 before 3. Persistence and resume are deferred.
+
+**How status reaches dispatcher:**
+- Each claude dispatcher starts gets `--settings '<json>'` with one command hook per event: SessionStart, UserPromptSubmit, Pre/PostToolUse, PermissionRequest, Notification, Stop, StopFailure, SessionEnd. Each hook runs `'<dispatcher exe>' hook`. The user's settings files are not touched.
+- `dispatcher hook` (`src/claude_hooks.rs`) reads the hook JSON from stdin and sends `"<session id>\n<json>"` to the Unix socket named in `DISPATCHER_SOCKET`. Both `DISPATCHER_SOCKET` and `DISPATCHER_SESSION` are set on every claude it starts. The hook prints nothing on stdout, because claude would add stdout to its context. If something goes wrong it exits 1 with a message on stderr, which claude shows as a "hook error". Median cost is about 2.5ms per hook.
+- A listener thread in the app parses each payload and posts `AppEvent::ClaudeHook`. Reports from a process that has since been replaced are ignored. The socket lives in `$TMPDIR` and is removed on quit. Leftover sockets from dead dispatchers are removed at startup.
+- `src/agent_status.rs`: a pure, unit-tested mapping from event to status.
+  - Statuses: Starting, Idle, Working, NeedsInput (with a question such as "Allow running `ls -d /tmp`?" or "Allow this edit to src/routes.ts?"), Done, Failed.
+  - A Stop whose last line ends in "?" counts as NeedsInput.
+  - `idle_prompt` and `permission_prompt` notifications are ignored: one is a 60s reminder, the other repeats PermissionRequest.
+  - `since` only resets when the status actually changes.
+
+**Findings from logging real hooks** (`DISPATCHER_LOG_HOOKS=1`):
+- **Folder trust gates the hooks.** In a folder that hasn't been trusted, claude shows its "Do you trust this folder?" dialog (inside the agent pane) once `--settings` carries hooks, and runs none of them until the dialog is accepted. `~/Projects/dispatcher` had never been trusted; the user approved accepting it for testing.
+- **Merging works.** Claude ran "UserPromptSubmit hooks 0/2", meaning our hook and a plugin's hook ran side by side.
+- **Order for a permission prompt:** UserPromptSubmit → PreToolUse → PermissionRequest → (answer) → PostToolUse → Stop.
+- **Esc-interrupt fires no Stop hook**, so status stayed Working. A timer after Esc would misfire: with claude's vim mode on, the first Esc only leaves INSERT and the turn keeps going. Claude's window title is a better signal: `◐ name` / `◑ name` while working, `✳ name` back at the prompt, including after an interrupt. So a Working agent whose title turns to `✳` becomes Idle (`AgentActivity::apply_title`), and a Stop hook still wins.
+
+**UI** (`src/ui/status.rs` holds one badge used everywhere):
+- **Tabs:** ▲ / ◐ / ✓ / ○ / ✕ glyphs.
+- **Waiting badge:** "▲ N waiting" on the right, or "N more waiting" while viewing a waiting agent; clicking it jumps.
+- **Agent header:** "▲ NEEDS INPUT · 2m".
+- **Overview rows:** status, time and the agent's question.
+- **Alert banner:** "▲ gamma needs input · Have you ever climbed…? · ⌃⇧N or click to jump there ×".
+  - Deviation from the design: it replaces the key-hint bar instead of adding a row. If it took its own row, every alert coming and going would resize every PTY.
+- **Next waiting:** ⌃⇧N and tab now jump to the longest-waiting agent, or show "no other agent is waiting on you".
+- **Quick answer:** 1-3 in the overview sends that digit to the selected waiting agent.
+
+**Verified end to end** (test tmux; prompts were tiny):
+- SessionStart → ○ IDLE.
+- "reply ok" → ◐ WORKING → ✓ DONE.
+- A Bash command in accept-edits mode → ▲ NEEDS INPUT, with the badge and banner showing in another agent's view.
+- Quick answer `1` from the overview approved it and the agent went → ✓ DONE.
+- A question reply → ▲ NEEDS INPUT, with the question text.
+- Esc Esc mid-turn → ○ IDLE.
+- Banner × dismissed it (the badge stays), and ⌃⇧N jumped to the waiting agent.
+- `/exit` → ✕ EXITED with "enter restart".
+- On quit, nothing is left running and the socket is removed.
+- Release startup: first frame in 3ms. 49 unit tests pass; clippy `-D warnings` is clean.
+
+---
+
 ## 2026-11-27 18:58 EST: Milestone 2, views from the design canvas
 
 **Goal.** Replace the fixed zsh + claude spike with what the "Agent terminal TUI" canvas describes: any number of claude agents and terminals, each with its own directory; tabs; an agent view with its linked terminal beside it; a prompt bar for creating things; close, restart, link and unlink.
