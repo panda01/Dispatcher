@@ -1,0 +1,11 @@
+[package]
+name = "dispatcher"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = "0.26"
+anyhow = "1"
+crossterm = "0.29"
+libc = "0.2"
+ratatui = "0.30"

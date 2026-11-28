@@ -1,0 +1,719 @@
+//! App state and behaviour: which agents and terminals exist, which view is
+//! shown, and what every key, click and PTY event does.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::time::Instant;
+
+use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::term::TermMode;
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::Frame;
+use ratatui::layout::{Position, Rect};
+
+use crate::app_event::{AppEvent, SessionId};
+use crate::host_colors::HostTerminalInfo;
+use crate::input_encoding::{encode_key, encode_paste};
+use crate::logging::log;
+use crate::paths::{display_path, resolve_directory};
+use crate::prompt::{
+    AgentField, ConfirmAction, Confirmation, LinkChoice, LinkTerminalForm, NewAgentForm, NewTerminalForm, Prompt, PromptKind,
+    PromptOutcome, TerminalField, TextField,
+};
+use crate::pty_session::{PaneSize, PtySession, stop_children};
+use crate::spawn_spec::{SpawnSpec, claude_spec, shell_spec};
+use crate::terminal_view::CursorPlacement;
+use crate::ui::layout::{pane_areas, screen_areas};
+use crate::ui::{self, ClickTarget, PaneRegion};
+use crate::workspace::{ItemId, ItemKind, Workspace};
+
+const SCROLL_LINES_PER_WHEEL_TICK: i32 = 3;
+/// Used when the host terminal doesn't report its pixel size.
+const FALLBACK_CELL_PIXELS: (u16, u16) = (8, 16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneFocus {
+    /// The agent (or the standalone terminal).
+    Main,
+    /// The agent's linked terminal.
+    Side,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Overview,
+    Agent { agent: ItemId, focus: PaneFocus },
+    /// A terminal that isn't linked to any agent, full width.
+    Terminal { terminal: ItemId },
+}
+
+/// Everything a key or a click can ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    ShowOverview,
+    Open(ItemId),
+    NextAgent,
+    ToggleFocus,
+    Focus(PaneFocus),
+    NewAgent,
+    NewTerminal,
+    /// Pick an existing terminal to link to this agent.
+    LinkTerminal(ItemId),
+    Unlink(ItemId),
+    Restart(ItemId),
+    Close(ItemId),
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessStatus {
+    Running { since: Instant },
+    Exited(Option<i32>),
+    NotStarted,
+}
+
+pub struct Process {
+    pub pty: PtySession,
+    started_at: Instant,
+}
+
+pub struct App {
+    pub workspace: Workspace,
+    pub processes: HashMap<ItemId, Process>,
+    pub view: View,
+    pub prompt: Option<Prompt>,
+    /// A message for the user (usually an error), shown until the next key press.
+    pub notice: Option<String>,
+    overview_selection: usize,
+    host: HostTerminalInfo,
+    screen: Rect,
+    cell_pixels: (u16, u16),
+    launch_dir: PathBuf,
+    app_events: Sender<AppEvent>,
+    next_session_id: SessionId,
+    click_targets: Vec<ClickTarget>,
+    pane_regions: Vec<PaneRegion>,
+    /// `DISPATCHER_LOG_KEYS=1` logs every key event, to diagnose what the host terminal sends.
+    log_keys: bool,
+    pub should_quit: bool,
+    pub fatal_error: Option<String>,
+}
+
+impl App {
+    pub fn new(host: HostTerminalInfo, app_events: Sender<AppEvent>, screen: Rect, launch_dir: &Path) -> Self {
+        Self {
+            workspace: Workspace::default(),
+            processes: HashMap::new(),
+            view: View::Overview,
+            prompt: None,
+            notice: None,
+            overview_selection: 0,
+            host,
+            screen,
+            cell_pixels: host_cell_pixels().unwrap_or(FALLBACK_CELL_PIXELS),
+            launch_dir: launch_dir.to_path_buf(),
+            app_events,
+            next_session_id: 0,
+            click_targets: Vec::new(),
+            pane_regions: Vec::new(),
+            log_keys: std::env::var("DISPATCHER_LOG_KEYS").is_ok_and(|value| value == "1"),
+            should_quit: false,
+            fatal_error: None,
+        }
+    }
+
+    pub fn handle(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::Input(input) => self.handle_input(input),
+            AppEvent::InputFailed(message) => {
+                self.fatal_error = Some(format!("reading the keyboard failed: {message}"));
+                self.should_quit = true;
+            },
+            AppEvent::Redraw => {},
+            AppEvent::PtyWrite(session, bytes) => {
+                if let Some(process) = self.process_for_session(session) {
+                    process.pty.write(bytes);
+                }
+            },
+            AppEvent::ColorRequest(session, index, format_reply) => {
+                let host = self.host;
+                if let Some(process) = self.process_for_session(session) {
+                    let program_color = process.pty.term().lock().colors()[index];
+                    let color = program_color.unwrap_or_else(|| host.color_for_index(index));
+                    process.pty.write(format_reply(color).into_bytes());
+                }
+            },
+            AppEvent::TextAreaSizeRequest(session, format_reply) => {
+                if let Some(process) = self.process_for_session(session) {
+                    let reply = format_reply(process.pty.size().window_size());
+                    process.pty.write(reply.into_bytes());
+                }
+            },
+            AppEvent::ChildExited(session, code) => {
+                if let Some(process) = self.process_for_session(session) {
+                    // alacritty reports the exit twice (with and without a status); keep the status.
+                    if process.pty.exit.is_none() {
+                        log(format!("session {session} exited with {code:?}"));
+                    }
+                    if process.pty.exit.is_none() || code.is_some() {
+                        process.pty.exit = Some(code);
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame) -> Option<CursorPlacement> {
+        let record = ui::draw(self, frame);
+        self.click_targets = record.clicks;
+        self.pane_regions = record.panes;
+        if let Some(cursor) = record.cursor {
+            frame.set_cursor_position(cursor.position);
+        }
+        record.cursor
+    }
+
+    /// Stops every child before the app exits.
+    pub fn shutdown(&mut self) {
+        let children = self.processes.values_mut().filter_map(|process| process.pty.take_child()).collect();
+        stop_children(children);
+    }
+
+    pub fn process_status(&self, item: ItemId) -> ProcessStatus {
+        match self.processes.get(&item) {
+            None => ProcessStatus::NotStarted,
+            Some(process) => match process.pty.exit {
+                Some(code) => ProcessStatus::Exited(code),
+                None => ProcessStatus::Running { since: process.started_at },
+            },
+        }
+    }
+
+    /// What the overview's selection points at: agents first, then terminals.
+    pub fn selected_overview_item(&self) -> Option<ItemId> {
+        self.overview_items().get(self.overview_selection).copied()
+    }
+
+    /// The item whose pane receives keystrokes.
+    pub fn focused_item(&self) -> Option<ItemId> {
+        match self.view {
+            View::Overview => None,
+            View::Terminal { terminal } => Some(terminal),
+            View::Agent { agent, focus: PaneFocus::Side } => {
+                self.workspace.linked_terminal(agent).map(|terminal| terminal.id).or(Some(agent))
+            },
+            View::Agent { agent, focus: PaneFocus::Main } => Some(agent),
+        }
+    }
+
+    fn overview_items(&self) -> Vec<ItemId> {
+        let agents = self.workspace.agents.iter().map(|agent| agent.id);
+        agents.chain(self.workspace.terminals.iter().map(|terminal| terminal.id)).collect()
+    }
+
+    fn process_for_session(&mut self, session: SessionId) -> Option<&mut Process> {
+        self.processes.values_mut().find(|process| process.pty.id == session)
+    }
+
+    // ---- input -------------------------------------------------------------
+
+    fn handle_input(&mut self, input: Event) {
+        match input {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
+            Event::Key(_) => {},
+            Event::Paste(text) => self.handle_paste(&text),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Resize(columns, lines) => {
+                self.screen = Rect::new(0, 0, columns, lines);
+                self.cell_pixels = host_cell_pixels().unwrap_or(FALLBACK_CELL_PIXELS);
+                self.sync_pane_sizes();
+            },
+            Event::FocusGained | Event::FocusLost => {},
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        if self.log_keys {
+            log(format!("key {:?} modifiers {:?} kind {:?}", key.code, key.modifiers, key.kind));
+        }
+        self.notice = None;
+        if self.prompt.is_some() {
+            self.handle_prompt_key(&key);
+            return;
+        }
+        if let Some(command) = self.shortcut_command(&key) {
+            self.run(command);
+            return;
+        }
+        match self.view {
+            View::Overview => self.handle_overview_key(&key),
+            View::Agent { .. } | View::Terminal { .. } => self.handle_pane_key(&key),
+        }
+    }
+
+    /// Ctrl+Shift+letter shortcuts work everywhere a prompt isn't open.
+    fn shortcut_command(&self, key: &KeyEvent) -> Option<Command> {
+        let letter = app_shortcut_letter(key)?;
+        match letter {
+            'g' => Some(Command::ShowOverview),
+            'n' => Some(Command::NextAgent),
+            't' => Some(Command::ToggleFocus),
+            'b' => Some(Command::NewTerminal),
+            'w' => self.focused_item().or_else(|| self.selected_overview_item()).map(Command::Close),
+            _ => None,
+        }
+    }
+
+    fn handle_overview_key(&mut self, key: &KeyEvent) {
+        let item_count = self.overview_items().len();
+        match key.code {
+            KeyCode::Enter => {
+                if let Some(item) = self.selected_overview_item() {
+                    self.run(Command::Open(item));
+                }
+            },
+            KeyCode::Char('n') => self.run(Command::NewAgent),
+            KeyCode::Char('b') => self.run(Command::NewTerminal),
+            KeyCode::Char('x') => {
+                if let Some(item) = self.selected_overview_item() {
+                    self.run(Command::Close(item));
+                }
+            },
+            KeyCode::Char('q') => self.run(Command::Quit),
+            KeyCode::Up | KeyCode::Left | KeyCode::Char('k' | 'h') if item_count > 0 => {
+                self.overview_selection = (self.overview_selection + item_count - 1) % item_count;
+            },
+            KeyCode::Down | KeyCode::Right | KeyCode::Char('j' | 'l') if item_count > 0 => {
+                self.overview_selection = (self.overview_selection + 1) % item_count;
+            },
+            _ => {},
+        }
+    }
+
+    fn handle_pane_key(&mut self, key: &KeyEvent) {
+        let Some(item) = self.focused_item() else { return };
+        if matches!(self.process_status(item), ProcessStatus::Exited(_)) {
+            if key.code == KeyCode::Enter {
+                self.run(Command::Restart(item));
+            }
+            return;
+        }
+        let Some(process) = self.processes.get(&item) else { return };
+        if let Some(bytes) = encode_key(key, process.pty.mode()) {
+            process.pty.scroll_view(Scroll::Bottom);
+            process.pty.write(bytes);
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        if let Some(prompt) = &mut self.prompt {
+            prompt.paste(text);
+            return;
+        }
+        let Some(process) = self.focused_item().and_then(|item| self.processes.get(&item)) else { return };
+        process.pty.write(encode_paste(text, process.pty.mode()));
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let position = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                // Later targets are drawn on top of earlier ones (a button inside a pane).
+                let target = self.click_targets.iter().rev().find(|target| target.area.contains(position));
+                if let Some(target) = target.copied() {
+                    self.notice = None;
+                    self.run(target.command);
+                }
+            },
+            MouseEventKind::ScrollUp => self.scroll_pane_at(position, SCROLL_LINES_PER_WHEEL_TICK),
+            MouseEventKind::ScrollDown => self.scroll_pane_at(position, -SCROLL_LINES_PER_WHEEL_TICK),
+            _ => {},
+        }
+    }
+
+    fn scroll_pane_at(&mut self, position: Position, lines: i32) {
+        let Some(region) = self.pane_regions.iter().find(|region| region.area.contains(position)) else { return };
+        let Some(process) = self.processes.get(&region.item) else { return };
+        let mode = process.pty.mode();
+        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            // Full-screen programs like less and vim scroll with arrow keys.
+            let arrow = if lines > 0 { KeyCode::Up } else { KeyCode::Down };
+            let bytes = encode_key(&KeyEvent::new(arrow, KeyModifiers::NONE), mode).unwrap_or_default();
+            process.pty.write(bytes.repeat(lines.unsigned_abs() as usize));
+        } else if !mode.intersects(TermMode::MOUSE_MODE) {
+            process.pty.scroll_view(Scroll::Delta(lines));
+        }
+    }
+
+    // ---- commands ------------------------------------------------------------
+
+    fn run(&mut self, command: Command) {
+        match command {
+            Command::ShowOverview => {
+                if let Some(item) = self.focused_item() {
+                    self.select_in_overview(item);
+                }
+                self.view = View::Overview;
+            },
+            Command::Open(item) => self.open(item),
+            Command::NextAgent => self.open_next_agent(),
+            Command::ToggleFocus => {
+                if let View::Agent { agent, focus } = self.view
+                    && self.workspace.linked_terminal(agent).is_some()
+                {
+                    let focus = if focus == PaneFocus::Main { PaneFocus::Side } else { PaneFocus::Main };
+                    self.view = View::Agent { agent, focus };
+                }
+            },
+            Command::Focus(focus) => {
+                if let View::Agent { agent, .. } = self.view {
+                    self.view = View::Agent { agent, focus };
+                }
+            },
+            Command::NewAgent => self.open_new_agent_prompt(),
+            Command::NewTerminal => self.open_new_terminal_prompt(),
+            Command::LinkTerminal(agent) => self.open_link_prompt(agent),
+            Command::Unlink(terminal) => {
+                self.workspace.unlink(terminal);
+                if let View::Agent { agent, .. } = self.view {
+                    self.view = View::Agent { agent, focus: PaneFocus::Main };
+                }
+                self.sync_pane_sizes();
+            },
+            Command::Restart(item) => {
+                if let Err(error) = self.start_process(item) {
+                    self.notice = Some(format!("couldn't restart: {error:#}"));
+                }
+            },
+            Command::Close(item) => self.request_close(item),
+            Command::Quit => self.request_quit(),
+        }
+    }
+
+    fn open(&mut self, item: ItemId) {
+        match self.workspace.kind_of(item) {
+            Some(ItemKind::Agent) => self.view = View::Agent { agent: item, focus: PaneFocus::Main },
+            Some(ItemKind::Terminal) => {
+                self.view = match self.workspace.terminal(item).and_then(|terminal| terminal.linked_agent) {
+                    Some(agent) => View::Agent { agent, focus: PaneFocus::Side },
+                    None => View::Terminal { terminal: item },
+                };
+            },
+            None => {},
+        }
+    }
+
+    fn open_next_agent(&mut self) {
+        let agents: Vec<ItemId> = self.workspace.agents.iter().map(|agent| agent.id).collect();
+        if agents.is_empty() {
+            self.notice = Some("no agents yet: press n in the overview to start one".into());
+            return;
+        }
+        let current = match self.view {
+            View::Agent { agent, .. } => agents.iter().position(|id| *id == agent),
+            _ => None,
+        };
+        let next = current.map_or(0, |index| (index + 1) % agents.len());
+        self.open(agents[next]);
+    }
+
+    fn select_in_overview(&mut self, item: ItemId) {
+        let item = match self.view {
+            View::Agent { agent, .. } => agent,
+            _ => item,
+        };
+        if let Some(index) = self.overview_items().iter().position(|id| *id == item) {
+            self.overview_selection = index;
+        }
+    }
+
+    /// The agent new things default to: the one being viewed, or the one selected in the overview.
+    fn current_agent(&self) -> Option<ItemId> {
+        match self.view {
+            View::Agent { agent, .. } => Some(agent),
+            View::Terminal { .. } => None,
+            View::Overview => self.selected_overview_item().filter(|item| self.workspace.agent(*item).is_some()),
+        }
+    }
+
+    fn default_directory(&self) -> String {
+        let directory = match self.view {
+            View::Terminal { terminal } => self.workspace.terminal(terminal).map(|terminal| terminal.cwd.clone()),
+            _ => self.current_agent().and_then(|agent| self.workspace.agent(agent)).map(|agent| agent.cwd.clone()),
+        };
+        display_path(directory.as_deref().unwrap_or(&self.launch_dir))
+    }
+
+    fn open_new_agent_prompt(&mut self) {
+        let form = NewAgentForm {
+            name: TextField::default(),
+            directory: TextField::with_text(&self.default_directory()),
+            focus: AgentField::Name,
+        };
+        self.prompt = Some(Prompt::new(PromptKind::NewAgent(form)));
+    }
+
+    fn open_new_terminal_prompt(&mut self) {
+        let mut link_choices: Vec<LinkChoice> = self
+            .workspace
+            .agents
+            .iter()
+            .map(|agent| LinkChoice { agent: Some(agent.id), label: agent.name.clone() })
+            .collect();
+        link_choices.push(LinkChoice { agent: None, label: "none".into() });
+        let current = self.current_agent();
+        let link_index = link_choices.iter().position(|choice| choice.agent == current).unwrap_or(link_choices.len() - 1);
+        let form = NewTerminalForm {
+            command: TextField::default(),
+            directory: TextField::with_text(&self.default_directory()),
+            link_choices,
+            link_index,
+            focus: TerminalField::Command,
+        };
+        self.prompt = Some(Prompt::new(PromptKind::NewTerminal(form)));
+    }
+
+    fn open_link_prompt(&mut self, agent: ItemId) {
+        let Some(agent_name) = self.workspace.agent(agent).map(|agent| agent.name.clone()) else { return };
+        let choices: Vec<(ItemId, String)> = self
+            .workspace
+            .terminals
+            .iter()
+            .filter(|terminal| terminal.linked_agent != Some(agent))
+            .map(|terminal| {
+                let linked_to = terminal.linked_agent.and_then(|other| self.workspace.agent(other)).map(|other| other.name.as_str());
+                let label = match linked_to {
+                    Some(other) => format!("{} (now ↳ {other})", terminal.name),
+                    None => terminal.name.clone(),
+                };
+                (terminal.id, label)
+            })
+            .collect();
+        if choices.is_empty() {
+            self.notice = Some("no other terminals to link: press ⌃⇧B to start one".into());
+            return;
+        }
+        let form = LinkTerminalForm { agent, agent_name, choices, index: 0 };
+        self.prompt = Some(Prompt::new(PromptKind::LinkTerminal(form)));
+    }
+
+    fn request_close(&mut self, item: ItemId) {
+        let still_running = matches!(self.process_status(item), ProcessStatus::Running { .. });
+        let confirmation = match self.workspace.kind_of(item) {
+            Some(ItemKind::Agent) => {
+                let name = self.workspace.agent(item).map(|agent| agent.name.clone()).unwrap_or_default();
+                Confirmation {
+                    question: format!("close agent {name}? claude will stop"),
+                    confirm_label: "close".into(),
+                    action: ConfirmAction::CloseAgent(item),
+                }
+            },
+            Some(ItemKind::Terminal) => {
+                let name = self.workspace.terminal(item).map(|terminal| terminal.name.clone()).unwrap_or_default();
+                Confirmation {
+                    question: format!("close terminal {name}? its process will stop"),
+                    confirm_label: "close".into(),
+                    action: ConfirmAction::CloseTerminal(item),
+                }
+            },
+            None => return,
+        };
+        if still_running {
+            self.prompt = Some(Prompt::new(PromptKind::Confirm(confirmation)));
+        } else {
+            self.confirm(confirmation.action);
+        }
+    }
+
+    fn request_quit(&mut self) {
+        let running = self.processes.values().filter(|process| process.pty.is_running()).count();
+        if running == 0 {
+            self.should_quit = true;
+            return;
+        }
+        let noun = if running == 1 { "process" } else { "processes" };
+        let confirmation = Confirmation {
+            question: format!("quit dispatcher? {running} running {noun} will stop"),
+            confirm_label: "quit".into(),
+            action: ConfirmAction::Quit,
+        };
+        self.prompt = Some(Prompt::new(PromptKind::Confirm(confirmation)));
+    }
+
+    // ---- prompt --------------------------------------------------------------
+
+    fn handle_prompt_key(&mut self, key: &KeyEvent) {
+        let Some(prompt) = &mut self.prompt else { return };
+        match prompt.handle_key(key) {
+            PromptOutcome::Editing => {},
+            PromptOutcome::Cancelled => self.prompt = None,
+            PromptOutcome::Submitted => self.submit_prompt(),
+        }
+    }
+
+    fn submit_prompt(&mut self) {
+        let Some(prompt) = self.prompt.take() else { return };
+        let result = match &prompt.kind {
+            PromptKind::NewAgent(form) => self.create_agent(form),
+            PromptKind::NewTerminal(form) => self.create_terminal(form),
+            PromptKind::LinkTerminal(form) => {
+                if let Some((terminal, _)) = form.choices.get(form.index) {
+                    self.workspace.link(*terminal, form.agent);
+                    self.sync_pane_sizes();
+                    self.view = View::Agent { agent: form.agent, focus: PaneFocus::Side };
+                }
+                Ok(())
+            },
+            PromptKind::Confirm(confirmation) => {
+                self.confirm(confirmation.action);
+                Ok(())
+            },
+        };
+        if let Err(error) = result {
+            // Keep the prompt open with what was typed, and say what went wrong.
+            self.prompt = Some(Prompt { error: Some(format!("{error:#}")), ..prompt });
+        }
+    }
+
+    fn create_agent(&mut self, form: &NewAgentForm) -> Result<()> {
+        let cwd = resolve_directory(form.directory.text(), &self.launch_dir)?;
+        let typed_name = form.name.text().trim();
+        let name = if typed_name.is_empty() { directory_name(&cwd) } else { typed_name.to_string() };
+        let agent = self.workspace.add_agent(&name, &cwd);
+        if let Err(error) = self.start_process(agent) {
+            self.workspace.remove_agent(agent);
+            return Err(error);
+        }
+        self.view = View::Agent { agent, focus: PaneFocus::Main };
+        Ok(())
+    }
+
+    fn create_terminal(&mut self, form: &NewTerminalForm) -> Result<()> {
+        let cwd = resolve_directory(form.directory.text(), &self.launch_dir)?;
+        let command = Some(form.command.text().trim().to_string()).filter(|command| !command.is_empty());
+        let terminal = self.workspace.add_terminal(&cwd, command, form.linked_agent());
+        // Linking shrinks the agent's pane.
+        self.sync_pane_sizes();
+        if let Err(error) = self.start_process(terminal) {
+            self.workspace.remove_terminal(terminal);
+            self.sync_pane_sizes();
+            return Err(error);
+        }
+        self.open(terminal);
+        Ok(())
+    }
+
+    fn confirm(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::CloseAgent(agent) => {
+                // Dropping the process stops it in the background.
+                self.processes.remove(&agent);
+                self.workspace.remove_agent(agent);
+                if matches!(self.view, View::Agent { agent: shown, .. } if shown == agent) {
+                    self.view = View::Overview;
+                }
+            },
+            ConfirmAction::CloseTerminal(terminal) => {
+                self.processes.remove(&terminal);
+                self.workspace.remove_terminal(terminal);
+                match self.view {
+                    View::Terminal { terminal: shown } if shown == terminal => self.view = View::Overview,
+                    View::Agent { agent, .. } => self.view = View::Agent { agent, focus: PaneFocus::Main },
+                    _ => {},
+                }
+            },
+            ConfirmAction::Quit => self.should_quit = true,
+        }
+        let item_count = self.overview_items().len();
+        self.overview_selection = self.overview_selection.min(item_count.saturating_sub(1));
+        self.sync_pane_sizes();
+    }
+
+    // ---- processes -------------------------------------------------------------
+
+    /// Starts (or restarts) the process behind an agent or terminal.
+    fn start_process(&mut self, item: ItemId) -> Result<()> {
+        let spec = self.spawn_spec_for(item)?;
+        let size = self.pane_size_for(item);
+        self.next_session_id += 1;
+        log(format!("starting {}", spec.describe()));
+        let pty = PtySession::spawn(self.next_session_id, &spec, size, self.app_events.clone())?;
+        // Replacing an old process drops it, which stops it in the background.
+        self.processes.insert(item, Process { pty, started_at: Instant::now() });
+        Ok(())
+    }
+
+    fn spawn_spec_for(&self, item: ItemId) -> Result<SpawnSpec> {
+        if let Some(agent) = self.workspace.agent(item) {
+            return Ok(claude_spec(&agent.cwd, vec!["--name".into(), agent.name.clone()], HashMap::new()));
+        }
+        let terminal = self.workspace.terminal(item).ok_or_else(|| anyhow::anyhow!("item {item} no longer exists"))?;
+        shell_spec(&terminal.cwd, terminal.command.as_deref())
+    }
+
+    /// The size of the pane that shows `item`, whether or not it's visible right now,
+    /// so switching views never makes a program reflow.
+    fn pane_size_for(&self, item: ItemId) -> PaneSize {
+        let body = screen_areas(self.screen).body;
+        let pane = match self.workspace.kind_of(item) {
+            Some(ItemKind::Agent) => pane_areas(body, self.workspace.linked_terminal(item).is_some()).main,
+            Some(ItemKind::Terminal) if self.workspace.terminal(item).is_some_and(|terminal| terminal.linked_agent.is_some()) => {
+                pane_areas(body, true).side.map_or(body, |side| side.pane)
+            },
+            _ => pane_areas(body, false).main,
+        };
+        let (cell_width, cell_height) = self.cell_pixels;
+        PaneSize { columns: pane.width.max(1), lines: pane.height.max(1), cell_width, cell_height }
+    }
+
+    fn sync_pane_sizes(&mut self) {
+        let sizes: Vec<(ItemId, PaneSize)> = self.processes.keys().map(|item| (*item, self.pane_size_for(*item))).collect();
+        for (item, size) in sizes {
+            if let Some(process) = self.processes.get_mut(&item) {
+                process.pty.resize(size);
+            }
+        }
+    }
+}
+
+/// The letter of a Ctrl+Shift+letter app shortcut. Only distinguishable from
+/// Ctrl+letter when the host terminal speaks the kitty keyboard protocol.
+fn app_shortcut_letter(key: &KeyEvent) -> Option<char> {
+    let modifiers = key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::SUPER);
+    if modifiers != KeyModifiers::CONTROL | KeyModifiers::SHIFT {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(c) if c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn directory_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| "agent".to_string(), |name| name.to_string_lossy().into_owned())
+}
+
+fn host_cell_pixels() -> Option<(u16, u16)> {
+    let size = crossterm::terminal::window_size().ok()?;
+    if size.width == 0 || size.height == 0 || size.columns == 0 || size.rows == 0 {
+        return None;
+    }
+    Some((size.width / size.columns, size.height / size.rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ctrl_shift_letters_are_app_shortcuts() {
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(app_shortcut_letter(&KeyEvent::new(KeyCode::Char('G'), ctrl_shift)), Some('g'));
+        assert_eq!(app_shortcut_letter(&KeyEvent::new(KeyCode::Char('w'), ctrl_shift)), Some('w'));
+        assert_eq!(app_shortcut_letter(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)), None);
+        assert_eq!(app_shortcut_letter(&KeyEvent::new(KeyCode::Char('w'), ctrl_shift | KeyModifiers::ALT)), None);
+        assert_eq!(app_shortcut_letter(&KeyEvent::new(KeyCode::Enter, ctrl_shift)), None);
+    }
+}

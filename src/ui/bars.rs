@@ -1,0 +1,176 @@
+//! The tab bar at the top, and the bottom bar: key hints, a notice, or the prompt.
+
+use crossterm::cursor::SetCursorStyle;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
+
+use super::{FrameRecord, RowWriter, text_width, theme};
+use crate::app::{App, Command, ProcessStatus, View};
+use crate::prompt::{AgentField, Prompt, PromptKind, TerminalField, TextField};
+use crate::terminal_view::CursorPlacement;
+
+pub fn draw_tab_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
+    let mut row = RowWriter::new(buf, area);
+    let overview_active = app.view == View::Overview;
+    let style = if overview_active { theme::panel().patch(theme::bright_bold()) } else { theme::text() };
+    let tab = row.text(" overview ", style);
+    record.click(tab, Command::ShowOverview);
+
+    let active_agent = match app.view {
+        View::Agent { agent, .. } => Some(agent),
+        _ => None,
+    };
+    for agent in &app.workspace.agents {
+        row.text("│", Style::new().fg(theme::BORDER));
+        let active = active_agent == Some(agent.id);
+        let base = if active { theme::panel() } else { Style::new() };
+        let exited = matches!(app.process_status(agent.id), ProcessStatus::Exited(_));
+        let name_style = match (active, exited) {
+            (true, _) => theme::bright_bold(),
+            (false, true) => theme::muted(),
+            (false, false) => theme::text(),
+        };
+        let name = row.text(&format!(" {} ", agent.name), base.patch(name_style));
+        record.click(name, Command::Open(agent.id));
+        let close = row.text("× ", base.patch(theme::muted()));
+        record.click(close, Command::Close(agent.id));
+    }
+    row.text("│", Style::new().fg(theme::BORDER));
+}
+
+/// (key, what it does, what clicking the hint runs)
+type KeyHint<'a> = (&'a str, &'a str, Option<Command>);
+
+pub fn draw_key_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
+    if let Some(notice) = &app.notice {
+        let mut row = RowWriter::filled(buf, area, theme::panel());
+        row.text(&format!(" {notice}"), theme::panel().patch(theme::error()));
+        return;
+    }
+    let selected = app.selected_overview_item();
+    let (left, right): (Vec<KeyHint>, Vec<KeyHint>) = match app.view {
+        View::Overview => (
+            vec![
+                ("enter", "open", selected.map(Command::Open)),
+                ("n", "+ agent", Some(Command::NewAgent)),
+                ("b", "+ terminal", Some(Command::NewTerminal)),
+                ("x", "close", selected.map(Command::Close)),
+                ("↑↓", "select", None),
+            ],
+            vec![("q", "quit", Some(Command::Quit))],
+        ),
+        View::Agent { agent, focus } => {
+            let mut left = vec![("⌃⇧G", "overview", Some(Command::ShowOverview)), ("⌃⇧N", "next agent", Some(Command::NextAgent))];
+            if app.workspace.linked_terminal(agent).is_some() {
+                let label = if focus == crate::app::PaneFocus::Main { "focus terminal" } else { "focus agent" };
+                left.push(("⌃⇧T", label, Some(Command::ToggleFocus)));
+            }
+            left.push(("⌃⇧B", "+ terminal", Some(Command::NewTerminal)));
+            (left, vec![("⌃⇧W", "close", app.focused_item().map(Command::Close))])
+        },
+        View::Terminal { terminal } => (
+            vec![
+                ("⌃⇧G", "overview", Some(Command::ShowOverview)),
+                ("⌃⇧N", "next agent", Some(Command::NextAgent)),
+                ("⌃⇧B", "+ terminal", Some(Command::NewTerminal)),
+            ],
+            vec![("⌃⇧W", "close", Some(Command::Close(terminal)))],
+        ),
+    };
+    let base = theme::panel();
+    let mut row = RowWriter::filled(buf, area, base);
+    row.text(" ", base);
+    write_hints(&mut row, &left, base, record);
+    let right_width: u16 = right.iter().map(|(key, label, _)| text_width(key) + text_width(label) + 4).sum();
+    row.align_right(right_width);
+    write_hints(&mut row, &right, base, record);
+}
+
+fn write_hints(row: &mut RowWriter, hints: &[KeyHint], base: Style, record: &mut FrameRecord) {
+    for (key, label, command) in hints {
+        let start = row.text(key, base.patch(Style::new().fg(theme::BRIGHT)));
+        let end = row.text(&format!(" {label}"), base.patch(theme::muted()));
+        row.text("   ", base);
+        if let Some(command) = command {
+            record.click(Rect { width: end.x + end.width - start.x, ..start }, *command);
+        }
+    }
+}
+
+pub fn draw_prompt_bar(prompt: &Prompt, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
+    let base = theme::panel();
+    let mut row = RowWriter::filled(buf, area, base);
+    let label = |focused: bool| base.patch(if focused { Style::new().fg(theme::BRIGHT) } else { theme::muted() });
+    let mut cursor = None;
+    let hints = match &prompt.kind {
+        PromptKind::NewAgent(form) => {
+            row.text(" new agent   ", base.patch(theme::muted()));
+            let name_focused = form.focus == AgentField::Name;
+            row.text("name › ", label(name_focused));
+            write_field(&mut row, &form.name, name_focused, "folder name", &mut cursor);
+            row.text("    ", base);
+            let directory_focused = form.focus == AgentField::Directory;
+            row.text("in › ", label(directory_focused));
+            write_field(&mut row, &form.directory, directory_focused, "", &mut cursor);
+            "enter start · tab switch field · esc cancel"
+        },
+        PromptKind::NewTerminal(form) => {
+            row.text(" new terminal   ", base.patch(theme::muted()));
+            let command_focused = form.focus == TerminalField::Command;
+            row.text("› ", label(command_focused));
+            write_field(&mut row, &form.command, command_focused, "interactive shell", &mut cursor);
+            row.text("    ", base);
+            let directory_focused = form.focus == TerminalField::Directory;
+            row.text("in › ", label(directory_focused));
+            write_field(&mut row, &form.directory, directory_focused, "", &mut cursor);
+            row.text("    ", base);
+            let link_focused = form.focus == TerminalField::Link;
+            row.text("link to ", label(link_focused));
+            let choice = form.link_choices.get(form.link_index).map_or("none", |choice| choice.label.as_str());
+            row.text(&format!("‹ {choice} ›"), label(link_focused));
+            if link_focused { "←→ choose · enter start · esc cancel" } else { "enter start · tab next field · esc cancel" }
+        },
+        PromptKind::LinkTerminal(form) => {
+            row.text(&format!(" link a terminal to {}   ", form.agent_name), base.patch(theme::muted()));
+            let choice = form.choices.get(form.index).map_or("none", |(_, label)| label.as_str());
+            row.text(&format!("‹ {choice} ›"), label(true));
+            "←→ choose · enter link · esc cancel"
+        },
+        PromptKind::Confirm(confirmation) => {
+            row.text(&format!(" {}", confirmation.question), base.patch(theme::bright_bold()));
+            row.text("   ", base);
+            row.text("y", base.patch(Style::new().fg(theme::BRIGHT)));
+            row.text(&format!(" {}", confirmation.confirm_label), base.patch(theme::muted()));
+            row.text("   ", base);
+            row.text("n", base.patch(Style::new().fg(theme::BRIGHT)));
+            row.text(" cancel", base.patch(theme::muted()));
+            ""
+        },
+    };
+    if let Some(error) = &prompt.error {
+        row.text(&format!("    ✕ {error}"), base.patch(theme::error()));
+    }
+    if !hints.is_empty() {
+        row.align_right(text_width(hints) + 1);
+        row.text(hints, base.patch(theme::muted()));
+    }
+    record.cursor = cursor;
+}
+
+/// Writes a text field; the focused one gets the cursor, an empty one shows a placeholder.
+fn write_field(row: &mut RowWriter, field: &TextField, focused: bool, placeholder: &str, cursor: &mut Option<CursorPlacement>) {
+    let base = theme::panel();
+    let start = row.x();
+    if field.text().is_empty() {
+        row.text(placeholder, base.patch(theme::muted()));
+    } else {
+        let style = if focused { Style::new().fg(theme::BRIGHT) } else { theme::text() };
+        row.text(field.text(), base.patch(style));
+    }
+    if focused {
+        let before_cursor: String = field.text().chars().take(field.cursor()).collect();
+        let x = start + text_width(&before_cursor);
+        *cursor = Some(CursorPlacement { position: Position::new(x, row.y()), style: SetCursorStyle::SteadyBar });
+    }
+}

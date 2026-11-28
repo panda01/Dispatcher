@@ -1,0 +1,103 @@
+//! The overview: every agent (a list for now; live tiles come later) and the
+//! TERMINALS strip.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+
+use super::layout::overview_areas;
+use super::panes::{exit_label, process_badge};
+use super::{FrameRecord, RowWriter, text_width, theme};
+use crate::app::{App, Command, ProcessStatus};
+use crate::paths::display_path;
+
+const NAME_COLUMN: u16 = 26;
+const WHERE_COLUMN: u16 = 70;
+
+pub fn draw(app: &App, body: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
+    let areas = overview_areas(body);
+    draw_agent_list(app, areas.agents, buf, record);
+    draw_terminals_strip(app, areas.terminals_strip, buf, record);
+}
+
+fn draw_agent_list(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
+    let selected = app.selected_overview_item();
+    if app.workspace.agents.is_empty() {
+        let lines = ["No agents yet.", "Press n to start claude in a directory, or b to open a terminal."];
+        for (offset, line) in lines.iter().enumerate() {
+            let row = Rect { y: area.y + 1 + offset as u16, height: 1, ..area };
+            if row.y < area.y + area.height {
+                RowWriter::new(buf, row).text(&format!("  {line}"), theme::muted());
+            }
+        }
+        return;
+    }
+    for (index, agent) in app.workspace.agents.iter().enumerate() {
+        let y = area.y + 1 + index as u16;
+        if y >= area.y + area.height {
+            break;
+        }
+        let row_area = Rect { y, height: 1, ..area };
+        let is_selected = selected == Some(agent.id);
+        let base = if is_selected { theme::panel() } else { Style::new() };
+        let mut row = RowWriter::filled(buf, row_area, base);
+        row.text(if is_selected { " › " } else { "   " }, base.patch(theme::bright_bold()));
+        let name_style = if is_selected { theme::bright_bold() } else { theme::text() };
+        row.text(&agent.name, base.patch(name_style));
+        row.pad_to(NAME_COLUMN, base);
+        row.text(&format!("claude · {}", display_path(&agent.cwd)), base.patch(theme::muted()));
+        if let ProcessStatus::Exited(code) = app.process_status(agent.id) {
+            row.text(&format!("  {}", exit_label(code)), base.patch(theme::error()));
+        }
+        row.pad_to(WHERE_COLUMN, base);
+        match app.workspace.linked_terminal(agent.id) {
+            Some(terminal) => {
+                row.text(&format!("↳ {} ", terminal.name), base.patch(theme::text()));
+                let (status, style) = process_badge(app.process_status(terminal.id));
+                row.text(&status, base.patch(style));
+            },
+            None => {
+                row.text("↳ no terminal linked", base.patch(theme::muted()));
+            },
+        }
+        record.click(row_area, Command::Open(agent.id));
+    }
+}
+
+/// "TERMINALS  ● web-dev ↳ flaky-tests ×   ✕ storybook exit 1 ×        + terminal"
+fn draw_terminals_strip(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
+    let selected = app.selected_overview_item();
+    let mut row = RowWriter::new(buf, area);
+    row.text(" TERMINALS  ", theme::muted());
+    if app.workspace.terminals.is_empty() {
+        row.text("none", theme::muted());
+    }
+    for terminal in &app.workspace.terminals {
+        let base = if selected == Some(terminal.id) { theme::panel() } else { Style::new() };
+        // "● web-dev" while running, "✕ storybook exit 1" once ended (as in the design).
+        let status = app.process_status(terminal.id);
+        let (badge, status_style) = process_badge(status);
+        let mut badge_words = badge.splitn(2, ' ');
+        let glyph = badge_words.next().unwrap_or_default();
+        let start = row.x();
+        row.text(&format!("{glyph} "), base.patch(status_style));
+        row.text(&terminal.name, base.patch(theme::text()));
+        if let ProcessStatus::Exited(_) = status {
+            row.text(&format!(" {}", badge_words.next().unwrap_or_default()), base.patch(status_style));
+        }
+        let linked_name = terminal.linked_agent.and_then(|agent| app.workspace.agent(agent)).map(|agent| agent.name.as_str());
+        match linked_name {
+            Some(name) => row.text(&format!(" ↳ {name}"), base.patch(theme::muted())),
+            None => row.text(" not linked", base.patch(theme::muted())),
+        };
+        let label_area = Rect::new(start, area.y, row.x() - start, 1);
+        record.click(label_area, Command::Open(terminal.id));
+        let close = row.text(" × ", base.patch(theme::muted()));
+        record.click(close, Command::Close(terminal.id));
+        row.text("  ", Style::new());
+    }
+    let button = "+ terminal ";
+    row.align_right(text_width(button));
+    let area = row.text(button, theme::text());
+    record.click(area, Command::NewTerminal);
+}
