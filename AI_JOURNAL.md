@@ -4,6 +4,54 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-11-27 21:22 EST: The scroll wheel scrolls claude and shell output
+
+**Report.** The user wanted the mouse wheel to scroll back through claude's output and through terminal output.
+
+**Root cause:**
+- The wheel code (`App::scroll_pane_at`) checked the alternate screen first: alternate screen meant 3 arrow keys, and a program that had asked for the mouse got nothing.
+- The user's `~/.claude/settings.json` has `"tui": "fullscreen"`. In that mode claude 2.1.332 runs on the alternate screen *and* turns on mouse tracking. This was read from the binary, read-only: `altScreenMouseTracking`, `MOUSE_SGR`, `wheelUp`, `CLAUDE_CODE_DISABLE_MOUSE`.
+- So every wheel tick reached claude as Up/Down arrows (prompt history or cursor moves), and its transcript never moved.
+
+**Change (option B of three; A was the routing fix alone, C also forwards clicks and drags):**
+- `src/app.rs`: `wheel_action(mode)` decides in the order iTerm2 and alacritty use:
+  1. the program asked for the mouse → a wheel report;
+  2. alternate screen + alternate scroll → 3 arrow keys (less, man);
+  3. otherwise → dispatcher's own scrollback, 3 lines a tick.
+- **One report per wheel event**, at the cell relative to the pane. That is exactly what claude would get from iTerm2 directly, and claude does its own acceleration (about a line per event).
+- `src/input_encoding.rs`: `encode_wheel_report` produces SGR (`CSI < 64/65 ; x ; y M`, plus 4/8/16 for Shift/Alt/Ctrl) or the legacy `CSI M` bytes, which can't reach past cell 223 (dropped, as xterm does).
+  - UTF-8 mouse mode (1005) is not supported.
+  - Pixel mode (1016) is also out: alacritty_terminal doesn't recognize it, so claude falls back to SGR cells.
+- `src/pty_session.rs`:
+  - `send_typed` jumps to the live screen and then writes; keys and now **pastes** both use it;
+  - `scrollback_offset` returns the number of lines the view sits above the live screen.
+- `src/ui/panes.rs`: while a pane shows history, its header gets a `↑ 88 lines back` chip (bright bold on `SELECTED`). It goes in the header, not over the output, so it never hides program text. It works for agents too, so claude in non-fullscreen mode would get it for free.
+- **Collapsed shells:**
+  - they take no wheel events, since their tail rows don't line up with the program's screen;
+  - a shell that collapses while scrolled back jumps to the bottom first (`focus_in_agent_view`), so its tail always shows the newest lines.
+
+**Verified end to end first** (test tmux `-L dtest`, 160×48, clean env, wheel sent as the SGR sequences iTerm2 produces):
+- **claude (fullscreen):** after it printed 1-200, wheel up scrolled the transcript all the way to the banner, and wheel down returned to "200". The prompt stayed empty the whole time.
+- **Standalone shell:** after `seq 1 500`, 5 ticks moved the view exactly 15 lines and showed "↑ 15 lines back". Wheel down to the bottom, a typed key, and a bracketed paste each returned to live output and cleared the chip.
+- **Encoding:** `cat -v` with `?1000h ?1006h` printed `^[[<64;41;19M` for a tick at screen cell 41,21, which is relative to the pane. Shift+Ctrl came through as 84. With `?1006l` it printed the legacy `` ^[[M`I3 ``.
+- **less:** 2 ticks down moved 6 lines and 1 up moved 3, with no chip.
+- **Linked shells:**
+  - the wheel over a collapsed shell changed nothing;
+  - scrolling the expanded zsh-3 and then clicking zsh-2 collapsed zsh-3 to its newest lines;
+  - re-expanding zsh-3 showed live output with no chip;
+  - the chip keeps the focused header's panel background around it.
+- **Startup:** first frame 9 ms after launch.
+
+**Then unit tests:**
+- `wheel_reports_use_sgr_when_the_program_asked_for_it`;
+- `legacy_wheel_reports_stop_at_the_protocols_last_cell`;
+- `the_wheel_goes_to_programs_that_asked_for_the_mouse_first` (covers the claude fullscreen case);
+- `the_scrollback_chip_only_shows_in_history`.
+
+61 tests pass; `cargo clippy --all-targets -D warnings` is clean.
+
+---
+
 ## 2026-11-27 20:35 EST: TODO.md shows finished work too
 
 **Why.** The user noted that much of the work was done but `TODO.md` didn't show it. The file had only ever listed the work still remaining.

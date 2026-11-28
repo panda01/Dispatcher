@@ -45,7 +45,7 @@ pub fn draw_agent_view(app: &App, agent_id: ItemId, body: Rect, buf: &mut Buffer
         if slot.expanded {
             draw_process(app, shell.id, slot.body, focused, buf, record);
         } else {
-            draw_process_tail(app, shell.id, slot.body, buf, record);
+            draw_process_tail(app, shell.id, slot.body, buf);
         }
         record.click(slot.body, Command::Focus(PaneFocus::Shell(shell.id)));
     }
@@ -70,6 +70,7 @@ fn draw_agent_header(app: &App, agent: &Agent, offer_link: bool, area: Rect, buf
     let badge = agent_badge(app, agent.id);
     let elapsed = badge.elapsed.map(|elapsed| format!(" · {elapsed}")).unwrap_or_default();
     row.text(&format!("   {} {}{elapsed}", badge.glyph, badge.label), badge.style);
+    draw_scrollback_chip(app, agent.id, Style::new(), &mut row);
     if offer_link {
         let hint = "↳ no terminal linked  ";
         let button = "+ link terminal ";
@@ -111,6 +112,7 @@ fn draw_terminal_header(
     if let ProcessStatus::Exited { since, .. } = process_status {
         row.text(&format!(" · {}", compact_duration(since.elapsed())), base.patch(theme::muted()));
     }
+    draw_scrollback_chip(app, terminal.id, base, &mut row);
 
     let mut buttons = vec![(" restart ", Command::Restart(terminal.id))];
     if is_side_pane {
@@ -146,11 +148,28 @@ fn draw_process(app: &App, item: ItemId, area: Rect, focused: bool, buf: &mut Bu
     }
 }
 
-/// A collapsed shell: just its newest lines, no cursor.
-fn draw_process_tail(app: &App, item: ItemId, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
-    record.panes.push(PaneRegion { area, item });
+/// A collapsed shell: just its newest lines, no cursor. It takes no wheel events:
+/// its rows don't line up with the program's screen.
+fn draw_process_tail(app: &App, item: ItemId, area: Rect, buf: &mut Buffer) {
     if let Some(process) = app.processes.get(&item) {
         render_terminal_tail(&process.pty.term().lock(), area, buf);
+    }
+}
+
+/// The "↑ 88 lines back" chip, while the pane shows its history rather than live output.
+fn draw_scrollback_chip(app: &App, item: ItemId, base: Style, row: &mut RowWriter) {
+    let lines_back = app.processes.get(&item).map_or(0, |process| process.pty.scrollback_offset());
+    let Some(label) = scrollback_label(lines_back) else { return };
+    row.text("   ", base);
+    row.text(&label, theme::selected().patch(theme::bright_bold()));
+}
+
+/// " ↑ 88 lines back ", or `None` on the live screen.
+fn scrollback_label(lines_back: usize) -> Option<String> {
+    match lines_back {
+        0 => None,
+        1 => Some(" ↑ 1 line back ".to_string()),
+        lines => Some(format!(" ↑ {lines} lines back ")),
     }
 }
 
@@ -170,5 +189,17 @@ pub fn process_badge(status: ProcessStatus) -> (String, Style) {
         ProcessStatus::Exited { code: Some(0), .. } => (exit_label(Some(0)), theme::muted()),
         ProcessStatus::Exited { code, .. } => (exit_label(code), theme::error()),
         ProcessStatus::NotStarted => ("○ not running".to_string(), theme::muted()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scrollback_chip_only_shows_in_history() {
+        assert_eq!(scrollback_label(0), None);
+        assert_eq!(scrollback_label(1).as_deref(), Some(" ↑ 1 line back "));
+        assert_eq!(scrollback_label(88).as_deref(), Some(" ↑ 88 lines back "));
     }
 }

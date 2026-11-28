@@ -30,6 +30,45 @@ pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelDirection {
+    Up,
+    Down,
+}
+
+/// A wheel tick as a mouse report, for programs that asked for the mouse
+/// (claude's fullscreen view, vim with mouse=a, htop). `column` and `line` are
+/// 0-based within the pane. `None` when the legacy encoding can't reach the cell.
+pub fn encode_wheel_report(
+    direction: WheelDirection,
+    column: u16,
+    line: u16,
+    modifiers: KeyModifiers,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    let mut button: u16 = match direction {
+        WheelDirection::Up => 64,
+        WheelDirection::Down => 65,
+    };
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        button += 4;
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        button += 8;
+    }
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        button += 16;
+    }
+    let (x, y) = (column + 1, line + 1);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return Some(format!("\x1b[<{button};{x};{y}M").into_bytes());
+    }
+    // Legacy reports carry each value as one byte offset by 32, so they stop at cell 223
+    // (xterm drops reports past it too).
+    let byte = |value: u16| u8::try_from(32 + value).ok();
+    Some(vec![ESC, b'[', b'M', byte(button)?, byte(x)?, byte(y)?])
+}
+
 /// The xterm/kitty modifier parameter: 1 + shift(1) + alt(2) + ctrl(4) + super(8).
 fn modifier_parameter(modifiers: KeyModifiers) -> u8 {
     let mut parameter = 1;
@@ -252,6 +291,25 @@ mod tests {
     fn release_events_are_dropped() {
         let release = KeyEvent::new_with_kind(KeyCode::Char('a'), NONE, KeyEventKind::Release);
         assert_eq!(encode_key(&release, TermMode::empty()), None);
+    }
+
+    #[test]
+    fn wheel_reports_use_sgr_when_the_program_asked_for_it() {
+        let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        assert_eq!(encode_wheel_report(WheelDirection::Up, 40, 18, NONE, sgr).unwrap(), b"\x1b[<64;41;19M");
+        assert_eq!(encode_wheel_report(WheelDirection::Down, 10, 3, NONE, sgr).unwrap(), b"\x1b[<65;11;4M");
+        assert_eq!(encode_wheel_report(WheelDirection::Up, 0, 0, SHIFT | CTRL, sgr).unwrap(), b"\x1b[<84;1;1M");
+        assert_eq!(encode_wheel_report(WheelDirection::Down, 0, 0, ALT, sgr).unwrap(), b"\x1b[<73;1;1M");
+        assert!(encode_wheel_report(WheelDirection::Up, 300, 0, NONE, sgr).is_some(), "SGR has no column limit");
+    }
+
+    #[test]
+    fn legacy_wheel_reports_stop_at_the_protocols_last_cell() {
+        let legacy = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(encode_wheel_report(WheelDirection::Up, 40, 18, NONE, legacy).unwrap(), b"\x1b[M`I3");
+        assert!(encode_wheel_report(WheelDirection::Up, 222, 222, NONE, legacy).is_some());
+        assert_eq!(encode_wheel_report(WheelDirection::Up, 223, 0, NONE, legacy), None);
+        assert_eq!(encode_wheel_report(WheelDirection::Up, 0, 223, NONE, legacy), None);
     }
 
     #[test]

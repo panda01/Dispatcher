@@ -167,6 +167,13 @@ impl PtySession {
         let _ = self.pty_loop.send(Msg::Input(bytes.into()));
     }
 
+    /// Input from the keyboard or a paste: like a real terminal, jump back to the
+    /// live screen first, then send it.
+    pub fn send_typed(&self, bytes: Vec<u8>) {
+        self.scroll_view(Scroll::Bottom);
+        self.write(bytes);
+    }
+
     pub fn resize(&mut self, size: PaneSize) {
         if size == self.size {
             return;
@@ -178,6 +185,11 @@ impl PtySession {
 
     pub fn scroll_view(&self, scroll: Scroll) {
         self.term.lock().scroll_display(scroll);
+    }
+
+    /// How many lines the view sits above the live screen (0 when it shows live output).
+    pub fn scrollback_offset(&self) -> usize {
+        self.term.lock().grid().display_offset()
     }
 
     /// Hands over the child so the caller can stop it (see [`stop_children`]).

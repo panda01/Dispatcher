@@ -34,6 +34,11 @@ What's done and what's left. Details and reasons for each change are in `AI_JOUR
   - stale-socket cleanup.
 - [x] **Multiple shells next to an agent** (item 1 below).
 - [x] **Plain Ctrl+G opens the overview** (claude was opening vi on it).
+- [x] **Scroll wheel** (2026-11-27):
+  - claude's fullscreen transcript scrolls (wheel reports go to programs that asked for the mouse);
+  - shells scroll their history, with a "↑ N lines back" chip in the header;
+  - less and man still get arrow keys;
+  - typing or pasting returns to live output.
 - [x] **Overview selection** is clearly visible on your iTerm2 theme.
 - [x] **New-agent name placeholder** shows the real name it will get.
 - [x] **Your `~/.zshrc`** skips the tmux picker inside dispatcher.
@@ -96,7 +101,7 @@ If rich web panes inside dispatcher become important, that's the case for the de
 
 ## 4. Milestone 6: polish
 - [ ] OSC 52: copying from claude or vim reaches the system clipboard (re-send it to iTerm2).
-- [ ] Forward mouse clicks, drags and wheel to programs that turned on mouse reporting, with coordinates relative to the pane.
+- [ ] Forward mouse clicks and drags to programs that turned on mouse reporting, with coordinates relative to the pane. The wheel is done (2026-11-27); `encode_wheel_report` in `src/input_encoding.rs` is the starting point.
 - [ ] Focus events: send `CSI I` / `CSI O` when switching panes, to programs that asked for them.
 - [ ] Bell marks a session as needing attention.
 - [ ] `?` help screen listing the keys.

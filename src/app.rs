@@ -17,7 +17,7 @@ use crate::agent_status::AgentActivity;
 use crate::app_event::{AppEvent, SessionId};
 use crate::claude_hooks::{SESSION_VAR, SOCKET_VAR};
 use crate::host_colors::HostTerminalInfo;
-use crate::input_encoding::{encode_key, encode_paste};
+use crate::input_encoding::{WheelDirection, encode_key, encode_paste, encode_wheel_report};
 use crate::logging::log;
 use crate::paths::{display_path, resolve_directory};
 use crate::prompt::{
@@ -417,8 +417,7 @@ impl App {
         }
         let Some(process) = self.processes.get(&item) else { return };
         if let Some(bytes) = encode_key(key, process.pty.mode()) {
-            process.pty.scroll_view(Scroll::Bottom);
-            process.pty.write(bytes);
+            process.pty.send_typed(bytes);
         }
     }
 
@@ -428,7 +427,7 @@ impl App {
             return;
         }
         let Some(process) = self.focused_item().and_then(|item| self.processes.get(&item)) else { return };
-        process.pty.write(encode_paste(text, process.pty.mode()));
+        process.pty.send_typed(encode_paste(text, process.pty.mode()));
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
@@ -442,23 +441,39 @@ impl App {
                     self.run(target.command);
                 }
             },
-            MouseEventKind::ScrollUp => self.scroll_pane_at(position, SCROLL_LINES_PER_WHEEL_TICK),
-            MouseEventKind::ScrollDown => self.scroll_pane_at(position, -SCROLL_LINES_PER_WHEEL_TICK),
+            MouseEventKind::ScrollUp => self.scroll_pane_at(position, WheelDirection::Up, mouse.modifiers),
+            MouseEventKind::ScrollDown => self.scroll_pane_at(position, WheelDirection::Down, mouse.modifiers),
             _ => {},
         }
     }
 
-    fn scroll_pane_at(&mut self, position: Position, lines: i32) {
+    fn scroll_pane_at(&mut self, position: Position, direction: WheelDirection, modifiers: KeyModifiers) {
         let Some(region) = self.pane_regions.iter().find(|region| region.area.contains(position)) else { return };
         let Some(process) = self.processes.get(&region.item) else { return };
         let mode = process.pty.mode();
-        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
-            // Full-screen programs like less and vim scroll with arrow keys.
-            let arrow = if lines > 0 { KeyCode::Up } else { KeyCode::Down };
-            let bytes = encode_key(&KeyEvent::new(arrow, KeyModifiers::NONE), mode).unwrap_or_default();
-            process.pty.write(bytes.repeat(lines.unsigned_abs() as usize));
-        } else if !mode.intersects(TermMode::MOUSE_MODE) {
-            process.pty.scroll_view(Scroll::Delta(lines));
+        match wheel_action(mode) {
+            WheelAction::ReportToProgram => {
+                // One report per tick, exactly what the program would get from iTerm2; it scrolls itself.
+                let (column, line) = (position.x - region.area.x, position.y - region.area.y);
+                if let Some(report) = encode_wheel_report(direction, column, line, modifiers, mode) {
+                    process.pty.write(report);
+                }
+            },
+            WheelAction::ArrowKeys => {
+                let arrow = match direction {
+                    WheelDirection::Up => KeyCode::Up,
+                    WheelDirection::Down => KeyCode::Down,
+                };
+                let bytes = encode_key(&KeyEvent::new(arrow, KeyModifiers::NONE), mode).unwrap_or_default();
+                process.pty.write(bytes.repeat(SCROLL_LINES_PER_WHEEL_TICK as usize));
+            },
+            WheelAction::ScrollBack => {
+                let lines = match direction {
+                    WheelDirection::Up => SCROLL_LINES_PER_WHEEL_TICK,
+                    WheelDirection::Down => -SCROLL_LINES_PER_WHEEL_TICK,
+                };
+                process.pty.scroll_view(Scroll::Delta(lines));
+            },
         }
     }
 
@@ -521,6 +536,11 @@ impl App {
     /// Shows `agent` with `focus`; a focused shell also becomes the expanded one.
     fn focus_in_agent_view(&mut self, agent: ItemId, focus: PaneFocus) {
         if let PaneFocus::Shell(shell) = focus {
+            let collapsing = self.expanded_shell_of(agent).filter(|expanded| *expanded != shell);
+            // A collapsed shell shows its newest lines, so it leaves its history behind.
+            if let Some(process) = collapsing.and_then(|expanded| self.processes.get(&expanded)) {
+                process.pty.scroll_view(Scroll::Bottom);
+            }
             self.expanded_shells.insert(agent, shell);
         }
         self.view = View::Agent { agent, focus };
@@ -855,6 +875,29 @@ fn ctrl_letter(key: &KeyEvent, with_shift: bool) -> Option<char> {
     }
 }
 
+/// What the mouse wheel does over a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WheelAction {
+    /// The program asked for the mouse (claude's fullscreen view, vim with mouse=a, htop): it scrolls itself.
+    ReportToProgram,
+    /// A full-screen program without the mouse (less, man): arrow keys.
+    ArrowKeys,
+    /// Plain output (a shell): scroll dispatcher's own history of the pane.
+    ScrollBack,
+}
+
+/// Decided by the modes the program turned on, in the order iTerm2 and alacritty use.
+/// The mouse comes first: claude's fullscreen view is on the alternate screen too.
+fn wheel_action(mode: TermMode) -> WheelAction {
+    if mode.intersects(TermMode::MOUSE_MODE) {
+        WheelAction::ReportToProgram
+    } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+        WheelAction::ArrowKeys
+    } else {
+        WheelAction::ScrollBack
+    }
+}
+
 fn directory_name(path: &Path) -> String {
     path.file_name().map_or_else(|| "agent".to_string(), |name| name.to_string_lossy().into_owned())
 }
@@ -903,5 +946,17 @@ mod tests {
             assert_eq!(app.shortcut_command(&ctrl(passed_through)), None, "Ctrl+{passed_through} must reach the program");
         }
         assert_eq!(app.shortcut_command(&ctrl_shift('t')), Some(Command::ToggleFocus));
+    }
+
+    #[test]
+    fn the_wheel_goes_to_programs_that_asked_for_the_mouse_first() {
+        // claude's fullscreen view: the alternate screen, alternate scroll (on by default) and the mouse.
+        let claude_fullscreen = TermMode::default() | TermMode::ALT_SCREEN | TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE;
+        assert_eq!(wheel_action(claude_fullscreen), WheelAction::ReportToProgram);
+        assert_eq!(wheel_action(TermMode::default() | TermMode::MOUSE_REPORT_CLICK), WheelAction::ReportToProgram);
+        // less and man: the alternate screen without the mouse.
+        assert_eq!(wheel_action(TermMode::default() | TermMode::ALT_SCREEN), WheelAction::ArrowKeys);
+        // A shell on the normal screen.
+        assert_eq!(wheel_action(TermMode::default()), WheelAction::ScrollBack);
     }
 }
