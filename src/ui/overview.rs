@@ -25,9 +25,16 @@ pub fn draw(app: &App, body: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
 fn draw_agent_list(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
     let selected = app.selected_overview_item();
     if app.workspace.agents.is_empty() {
-        let lines = ["No agents yet.", "Press n to start claude in a directory, or b to open a terminal."];
+        let lines = [
+            "No agents yet.",
+            "Press n to start claude in a directory, or b to open a terminal.",
+        ];
         for (offset, line) in lines.iter().enumerate() {
-            let row = Rect { y: area.y + 1 + offset as u16, height: 1, ..area };
+            let row = Rect {
+                y: area.y + 1 + offset as u16,
+                height: 1,
+                ..area
+            };
             if row.y < area.y + area.height {
                 RowWriter::new(buf, row).text(&format!("  {line}"), theme::muted());
             }
@@ -39,12 +46,23 @@ fn draw_agent_list(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRe
         if y >= area.y + area.height {
             break;
         }
-        let row_area = Rect { y, height: 1, ..area };
+        let row_area = Rect {
+            y,
+            height: 1,
+            ..area
+        };
         let is_selected = selected == Some(agent.id);
-        let base = if is_selected { theme::selected() } else { Style::new() };
+        let base = if is_selected {
+            theme::selected()
+        } else {
+            Style::new()
+        };
         let badge = agent_badge(app, agent.id);
         let mut row = RowWriter::filled(buf, row_area, base);
-        row.text(if is_selected { " › " } else { "   " }, base.patch(theme::bright_bold()));
+        row.text(
+            if is_selected { " › " } else { "   " },
+            base.patch(theme::bright_bold()),
+        );
         row.text(&format!("{} ", badge.glyph), base.patch(badge.style));
         let name_style = match (badge.needs_input, is_selected) {
             (true, _) => theme::alert(),
@@ -53,10 +71,19 @@ fn draw_agent_list(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRe
         };
         row.text(&agent.name, base.patch(name_style));
         row.pad_to(DIRECTORY_COLUMN, base);
-        row.text(&format!("claude · {}", display_path(&agent.cwd)), base.patch(theme::muted()));
+        row.text(
+            &format!("claude · {}", display_path(&agent.cwd)),
+            base.patch(theme::muted()),
+        );
         row.pad_to(STATUS_COLUMN, base);
-        let elapsed = badge.elapsed.map(|elapsed| format!(" · {elapsed}")).unwrap_or_default();
-        row.text(&format!("{}{elapsed}", badge.label), base.patch(badge.style));
+        let elapsed = badge
+            .elapsed
+            .map(|elapsed| format!(" · {elapsed}"))
+            .unwrap_or_default();
+        row.text(
+            &format!("{}{elapsed}", badge.label),
+            base.patch(badge.style),
+        );
         row.pad_to(LINK_COLUMN, base);
         // "↳ web-dev ● · storybook ✕ exit 1"
         let shells = app.workspace.linked_terminals(agent.id);
@@ -64,14 +91,26 @@ fn draw_agent_list(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRe
             row.text("↳ no terminal", base.patch(theme::muted()));
         }
         for (index, shell) in shells.iter().enumerate() {
-            row.text(if index == 0 { "↳ " } else { " · " }, base.patch(theme::muted()));
+            row.text(
+                if index == 0 { "↳ " } else { " · " },
+                base.patch(theme::muted()),
+            );
             row.text(&format!("{} ", shell.name), base.patch(theme::text()));
             let status = app.process_status(shell.id);
             let (badge, style) = process_badge(status);
-            let shown = if let ProcessStatus::Running { .. } = status { "●" } else { badge.as_str() };
+            let shown = if let ProcessStatus::Running { .. } = status {
+                "●"
+            } else {
+                badge.as_str()
+            };
             row.text(shown, base.patch(style));
         }
-        if let Some(question) = app.activities.get(&agent.id).filter(|activity| activity.needs_input()).and_then(|activity| activity.attention.as_deref()) {
+        if let Some(question) = app
+            .activities
+            .get(&agent.id)
+            .filter(|activity| activity.needs_input())
+            .and_then(|activity| activity.attention.as_deref())
+        {
             row.text(&format!("    {question}"), base.patch(theme::alert()));
         }
         record.click(row_area, Command::Open(agent.id));
@@ -88,7 +127,11 @@ fn draw_terminals_strip(app: &App, area: Rect, buf: &mut Buffer, record: &mut Fr
     }
     for terminal in &app.workspace.terminals {
         let is_selected = selected == Some(terminal.id);
-        let base = if is_selected { theme::selected() } else { Style::new() };
+        let base = if is_selected {
+            theme::selected()
+        } else {
+            Style::new()
+        };
         // "● web-dev" while running, "✕ storybook exit 1" once ended (as in the design).
         let status = app.process_status(terminal.id);
         let (badge, status_style) = process_badge(status);
@@ -99,11 +142,24 @@ fn draw_terminals_strip(app: &App, area: Rect, buf: &mut Buffer, record: &mut Fr
             row.text("› ", base.patch(theme::bright_bold()));
         }
         row.text(&format!("{glyph} "), base.patch(status_style));
-        row.text(&terminal.name, base.patch(if is_selected { theme::bright_bold() } else { theme::text() }));
+        row.text(
+            &terminal.name,
+            base.patch(if is_selected {
+                theme::bright_bold()
+            } else {
+                theme::text()
+            }),
+        );
         if let ProcessStatus::Exited { .. } = status {
-            row.text(&format!(" {}", badge_words.next().unwrap_or_default()), base.patch(status_style));
+            row.text(
+                &format!(" {}", badge_words.next().unwrap_or_default()),
+                base.patch(status_style),
+            );
         }
-        let linked_name = terminal.linked_agent.and_then(|agent| app.workspace.agent(agent)).map(|agent| agent.name.as_str());
+        let linked_name = terminal
+            .linked_agent
+            .and_then(|agent| app.workspace.agent(agent))
+            .map(|agent| agent.name.as_str());
         match linked_name {
             Some(name) => row.text(&format!(" ↳ {name}"), base.patch(theme::muted())),
             None => row.text(" not linked", base.patch(theme::muted())),

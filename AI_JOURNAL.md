@@ -4,6 +4,29 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-11-27 21:29 EST: Standard rustfmt formatting, and CI
+
+**Why.** The code had been formatted by hand in a house style (lines up to about 140 characters, one-line struct literals, `},` after match-arm blocks), and no `rustfmt.toml` described it. Default `cargo fmt --check` flagged 258 places across all 23 source files. The user chose the standard: rustfmt with its defaults, the most common choice in Rust. They also asked for CI covering build, format, and unit and integration tests.
+
+**Change:**
+- Ran `cargo fmt` with no config file. All 23 files changed, layout only (+1619 / −432 lines); no code changed.
+- New `.github/workflows/ci.yml` (GitHub Actions). It runs on every push to `master` and on every pull request, and a newer push cancels a run still going. Runner: `macos-latest`, since dispatcher targets macOS and uses Unix PTYs and sockets; the repo is public, so macOS minutes are free. The steps run cheapest first and stop at the first failure:
+  1. `cargo fmt --check`
+  2. `cargo clippy --locked --all-targets -- -D warnings`. Clippy wasn't in the user's list, but the project already treats it as a gate (see earlier entries).
+  3. `cargo build --locked --release`
+  4. `cargo test --locked`: unit tests in `src/`, and integration tests in `tests/` once there are any (none yet).
+- Tools: `actions/checkout@v7` (latest release, checked through the GitHub API), `dtolnay/rust-toolchain@stable` with rustfmt and clippy, and `Swatinem/rust-cache@v2`.
+- `--locked` makes CI use the committed `Cargo.lock` and fail if it is out of date.
+
+**Verified:**
+- The workflow parses. Ruby's YAML reads `on:` as the boolean `true`, a YAML 1.1 quirk that GitHub doesn't have.
+- Each `run:` step, extracted from the file and run locally as written, passed. 61 tests pass.
+- No test needs anything a CI runner lacks: the tests use only `HOME` and `/tmp`.
+- End-to-end smoke test of the reformatted release build in `tmux -L dtest`: a shell, wheel scrollback with the "↑ 12 lines back" chip, typing returned to live output, first frame 3 ms after launch, clean quit.
+- CI itself hasn't run on GitHub yet. That happens on the user's next push.
+
+---
+
 ## 2026-11-27 21:22 EST: The scroll wheel scrolls claude and shell output
 
 **Report.** The user wanted the mouse wheel to scroll back through claude's output and through terminal output.

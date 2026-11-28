@@ -55,8 +55,12 @@ pub fn draw(app: &App, frame: &mut Frame) -> FrameRecord {
     bars::draw_tab_bar(app, areas.tab_bar, buf, &mut record);
     match app.view {
         View::Overview => overview::draw(app, areas.body, buf, &mut record),
-        View::Agent { agent, .. } => panes::draw_agent_view(app, agent, areas.body, buf, &mut record),
-        View::Terminal { terminal } => panes::draw_terminal_view(app, terminal, areas.body, buf, &mut record),
+        View::Agent { agent, .. } => {
+            panes::draw_agent_view(app, agent, areas.body, buf, &mut record)
+        }
+        View::Terminal { terminal } => {
+            panes::draw_terminal_view(app, terminal, areas.body, buf, &mut record)
+        }
     }
     match &app.prompt {
         Some(prompt) => bars::draw_prompt_bar(app, prompt, areas.bottom_bar, buf, &mut record),
@@ -89,7 +93,9 @@ impl<'a> RowWriter<'a> {
         if self.row.height == 0 || self.x >= right {
             return Rect::new(self.x.min(right), self.row.y, 0, 0);
         }
-        let (end_x, _) = self.buf.set_stringn(self.x, self.row.y, text, usize::from(right - self.x), style);
+        let (end_x, _) =
+            self.buf
+                .set_stringn(self.x, self.row.y, text, usize::from(right - self.x), style);
         let area = Rect::new(self.x, self.row.y, end_x - self.x, 1);
         self.x = end_x;
         area

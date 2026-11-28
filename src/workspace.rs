@@ -40,7 +40,11 @@ impl Workspace {
     pub fn add_agent(&mut self, name: &str, cwd: &Path) -> ItemId {
         let id = self.allocate_id();
         let name = self.unique_agent_name(name);
-        self.agents.push(Agent { id, name, cwd: cwd.to_path_buf() });
+        self.agents.push(Agent {
+            id,
+            name,
+            cwd: cwd.to_path_buf(),
+        });
         id
     }
 
@@ -50,11 +54,25 @@ impl Workspace {
     }
 
     /// Adds a terminal, optionally linked to `link_to` (next to that agent's other shells).
-    pub fn add_terminal(&mut self, cwd: &Path, command: Option<String>, link_to: Option<ItemId>) -> ItemId {
+    pub fn add_terminal(
+        &mut self,
+        cwd: &Path,
+        command: Option<String>,
+        link_to: Option<ItemId>,
+    ) -> ItemId {
         let id = self.allocate_id();
         let base_name = terminal_name_for(command.as_deref());
-        let name = unique_name(&base_name, self.terminals.iter().map(|terminal| terminal.name.as_str()));
-        self.terminals.push(Terminal { id, name, cwd: cwd.to_path_buf(), command, linked_agent: None });
+        let name = unique_name(
+            &base_name,
+            self.terminals.iter().map(|terminal| terminal.name.as_str()),
+        );
+        self.terminals.push(Terminal {
+            id,
+            name,
+            cwd: cwd.to_path_buf(),
+            command,
+            linked_agent: None,
+        });
         if let Some(agent) = link_to {
             self.link(id, agent);
         }
@@ -81,7 +99,10 @@ impl Workspace {
 
     /// The shells shown next to `agent`, top to bottom (creation order).
     pub fn linked_terminals(&self, agent: ItemId) -> Vec<&Terminal> {
-        self.terminals.iter().filter(|terminal| terminal.linked_agent == Some(agent)).collect()
+        self.terminals
+            .iter()
+            .filter(|terminal| terminal.linked_agent == Some(agent))
+            .collect()
     }
 
     /// Links `terminal` to `agent`, next to its other shells. A terminal belongs
@@ -90,13 +111,21 @@ impl Workspace {
         if self.agent(agent).is_none() {
             return;
         }
-        if let Some(terminal) = self.terminals.iter_mut().find(|candidate| candidate.id == terminal) {
+        if let Some(terminal) = self
+            .terminals
+            .iter_mut()
+            .find(|candidate| candidate.id == terminal)
+        {
             terminal.linked_agent = Some(agent);
         }
     }
 
     pub fn unlink(&mut self, terminal: ItemId) {
-        if let Some(terminal) = self.terminals.iter_mut().find(|candidate| candidate.id == terminal) {
+        if let Some(terminal) = self
+            .terminals
+            .iter_mut()
+            .find(|candidate| candidate.id == terminal)
+        {
             terminal.linked_agent = None;
         }
     }
@@ -123,7 +152,11 @@ impl Workspace {
 
 /// `base`, or `base-2`, `base-3`... if that name is taken.
 pub fn unique_name<'a>(base: &str, existing: impl Iterator<Item = &'a str> + Clone) -> String {
-    let base = if base.trim().is_empty() { "untitled" } else { base.trim() };
+    let base = if base.trim().is_empty() {
+        "untitled"
+    } else {
+        base.trim()
+    };
     if !existing.clone().any(|name| name == base) {
         return base.to_string();
     }
@@ -136,19 +169,32 @@ pub fn unique_name<'a>(base: &str, existing: impl Iterator<Item = &'a str> + Clo
 /// A short name for a terminal: the script for `npm run dev`-style commands,
 /// otherwise the program; the shell's name when there is no command.
 pub fn terminal_name_for(command: Option<&str>) -> String {
-    const RUNNERS: &[&str] = &["npm", "pnpm", "yarn", "bun", "npx", "bunx", "run", "exec", "uv", "poetry", "cargo"];
+    const RUNNERS: &[&str] = &[
+        "npm", "pnpm", "yarn", "bun", "npx", "bunx", "run", "exec", "uv", "poetry", "cargo",
+    ];
     let Some(command) = command.map(str::trim).filter(|command| !command.is_empty()) else {
         return shell_name();
     };
     let words: Vec<&str> = command.split_whitespace().collect();
-    let meaningful = words.iter().find(|word| !RUNNERS.contains(word) && !word.starts_with('-')).unwrap_or(&words[0]);
-    Path::new(meaningful).file_name().map_or(meaningful.to_string(), |name| name.to_string_lossy().into_owned())
+    let meaningful = words
+        .iter()
+        .find(|word| !RUNNERS.contains(word) && !word.starts_with('-'))
+        .unwrap_or(&words[0]);
+    Path::new(meaningful)
+        .file_name()
+        .map_or(meaningful.to_string(), |name| {
+            name.to_string_lossy().into_owned()
+        })
 }
 
 fn shell_name() -> String {
     std::env::var("SHELL")
         .ok()
-        .and_then(|shell| Path::new(&shell).file_name().map(|name| name.to_string_lossy().into_owned()))
+        .and_then(|shell| {
+            Path::new(&shell)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
         .unwrap_or_else(|| "shell".to_string())
 }
 
@@ -166,10 +212,19 @@ mod tests {
 
     #[test]
     fn terminal_names_come_from_the_command() {
-        assert_eq!(terminal_name_for(Some("npm run storybook -- --port 6006")), "storybook");
+        assert_eq!(
+            terminal_name_for(Some("npm run storybook -- --port 6006")),
+            "storybook"
+        );
         assert_eq!(terminal_name_for(Some("pnpm dev")), "dev");
-        assert_eq!(terminal_name_for(Some("python3 -m http.server 8765")), "python3");
-        assert_eq!(terminal_name_for(Some("./scripts/serve.sh --watch")), "serve.sh");
+        assert_eq!(
+            terminal_name_for(Some("python3 -m http.server 8765")),
+            "python3"
+        );
+        assert_eq!(
+            terminal_name_for(Some("./scripts/serve.sh --watch")),
+            "serve.sh"
+        );
         assert_eq!(terminal_name_for(Some("cargo run")), "cargo");
     }
 
@@ -177,10 +232,15 @@ mod tests {
     fn an_agent_has_several_shells_in_creation_order() {
         let mut workspace = Workspace::default();
         let agent = workspace.add_agent("api", Path::new("/tmp"));
-        let first = workspace.add_terminal(Path::new("/tmp"), Some("npm run dev".into()), Some(agent));
+        let first =
+            workspace.add_terminal(Path::new("/tmp"), Some("npm run dev".into()), Some(agent));
         let second = workspace.add_terminal(Path::new("/tmp"), None, Some(agent));
         let third = workspace.add_terminal(Path::new("/tmp"), Some("ls".into()), Some(agent));
-        let shells: Vec<ItemId> = workspace.linked_terminals(agent).iter().map(|shell| shell.id).collect();
+        let shells: Vec<ItemId> = workspace
+            .linked_terminals(agent)
+            .iter()
+            .map(|shell| shell.id)
+            .collect();
         assert_eq!(shells, vec![first, second, third]);
     }
 
@@ -192,7 +252,11 @@ mod tests {
         let shell = workspace.add_terminal(Path::new("/tmp"), None, Some(api));
         let other = workspace.add_terminal(Path::new("/tmp"), None, Some(api));
         workspace.link(shell, web);
-        let api_shells: Vec<ItemId> = workspace.linked_terminals(api).iter().map(|shell| shell.id).collect();
+        let api_shells: Vec<ItemId> = workspace
+            .linked_terminals(api)
+            .iter()
+            .map(|shell| shell.id)
+            .collect();
         assert_eq!(api_shells, vec![other]);
         assert_eq!(workspace.linked_terminals(web).len(), 1);
     }

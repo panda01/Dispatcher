@@ -8,8 +8,12 @@ pub fn compact_duration(elapsed: Duration) -> String {
         60..3600 => format!("{}m", seconds / 60),
         _ => {
             let minutes = (seconds / 60) % 60;
-            if minutes == 0 { format!("{}h", seconds / 3600) } else { format!("{}h {minutes}m", seconds / 3600) }
-        },
+            if minutes == 0 {
+                format!("{}h", seconds / 3600)
+            } else {
+                format!("{}h {minutes}m", seconds / 3600)
+            }
+        }
     }
 }
 

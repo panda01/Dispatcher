@@ -41,8 +41,10 @@ const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(2);
 pub fn hook_settings_json(dispatcher_exe: &Path) -> String {
     let command = format!("{} hook", shell_quote(&dispatcher_exe.to_string_lossy()));
     let hook = json!([{ "hooks": [{ "type": "command", "command": command, "timeout": HOOK_TIMEOUT_SECONDS }] }]);
-    let hooks: serde_json::Map<String, serde_json::Value> =
-        HOOKED_EVENTS.iter().map(|event| (event.to_string(), hook.clone())).collect();
+    let hooks: serde_json::Map<String, serde_json::Value> = HOOKED_EVENTS
+        .iter()
+        .map(|event| (event.to_string(), hook.clone()))
+        .collect();
     json!({ "hooks": hooks }).to_string()
 }
 
@@ -89,10 +91,15 @@ const SOCKET_SUFFIX: &str = ".sock";
 
 /// A dispatcher that was killed (window closed, SIGKILL) can't remove its socket.
 fn remove_sockets_of_dead_dispatchers() {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let pid = name.strip_prefix(SOCKET_PREFIX).and_then(|rest| rest.strip_suffix(SOCKET_SUFFIX)).and_then(|pid| pid.parse::<i32>().ok());
+        let pid = name
+            .strip_prefix(SOCKET_PREFIX)
+            .and_then(|rest| rest.strip_suffix(SOCKET_SUFFIX))
+            .and_then(|pid| pid.parse::<i32>().ok());
         // SAFETY: kill with signal 0 only checks whether the process exists.
         if let Some(pid) = pid
             && unsafe { libc::kill(pid, 0) } != 0
@@ -116,7 +123,9 @@ fn receive_report(mut stream: UnixStream, app_events: &Sender<AppEvent>, log_pay
         return;
     };
     let Ok(session) = session_line.trim().parse::<SessionId>() else {
-        log(format!("hook report with a bad session id: {session_line:?}"));
+        log(format!(
+            "hook report with a bad session id: {session_line:?}"
+        ));
         return;
     };
     if log_payloads {
@@ -125,8 +134,10 @@ fn receive_report(mut stream: UnixStream, app_events: &Sender<AppEvent>, log_pay
     match parse_hook_payload(payload) {
         Ok(event) => {
             let _ = app_events.send(AppEvent::ClaudeHook(session, event));
-        },
-        Err(error) => log(format!("unreadable hook payload from session {session}: {error}")),
+        }
+        Err(error) => log(format!(
+            "unreadable hook payload from session {session}: {error}"
+        )),
     }
 }
 
@@ -138,17 +149,25 @@ pub fn run_hook_client() -> ExitCode {
         Err(error) => {
             eprintln!("dispatcher hook: {error:#}");
             ExitCode::FAILURE
-        },
+        }
     }
 }
 
 fn forward_hook_to_app() -> Result<()> {
-    let socket = std::env::var(SOCKET_VAR).with_context(|| format!("{SOCKET_VAR} is not set; was this claude started by dispatcher?"))?;
-    let session = std::env::var(SESSION_VAR).with_context(|| format!("{SESSION_VAR} is not set"))?;
+    let socket = std::env::var(SOCKET_VAR).with_context(|| {
+        format!("{SOCKET_VAR} is not set; was this claude started by dispatcher?")
+    })?;
+    let session =
+        std::env::var(SESSION_VAR).with_context(|| format!("{SESSION_VAR} is not set"))?;
     let mut payload = String::new();
-    std::io::stdin().read_to_string(&mut payload).context("reading the hook payload from stdin")?;
-    let mut stream = UnixStream::connect(&socket).with_context(|| format!("dispatcher isn't listening on {socket}"))?;
-    stream.write_all(format!("{session}\n{payload}").as_bytes()).context("sending the hook to dispatcher")?;
+    std::io::stdin()
+        .read_to_string(&mut payload)
+        .context("reading the hook payload from stdin")?;
+    let mut stream = UnixStream::connect(&socket)
+        .with_context(|| format!("dispatcher isn't listening on {socket}"))?;
+    stream
+        .write_all(format!("{session}\n{payload}").as_bytes())
+        .context("sending the hook to dispatcher")?;
     Ok(())
 }
 
@@ -158,7 +177,9 @@ mod tests {
 
     #[test]
     fn settings_register_one_quoted_command_per_event() {
-        let settings: serde_json::Value = serde_json::from_str(&hook_settings_json(Path::new("/opt/my apps/dispatcher"))).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(&hook_settings_json(Path::new("/opt/my apps/dispatcher")))
+                .unwrap();
         let hooks = settings["hooks"].as_object().unwrap();
         assert_eq!(hooks.len(), HOOKED_EVENTS.len());
         let stop = &hooks["Stop"][0]["hooks"][0];

@@ -39,6 +39,7 @@ What's done and what's left. Details and reasons for each change are in `AI_JOUR
   - shells scroll their history, with a "↑ N lines back" chip in the header;
   - less and man still get arrow keys;
   - typing or pasting returns to live output.
+- [x] **Standard rustfmt formatting and CI** (2026-11-27): `.github/workflows/ci.yml` runs format → clippy → build → tests on macOS for pushes to `master` and for pull requests.
 - [x] **Overview selection** is clearly visible on your iTerm2 theme.
 - [x] **New-agent name placeholder** shows the real name it will get.
 - [x] **Your `~/.zshrc`** skips the tmux picker inside dispatcher.

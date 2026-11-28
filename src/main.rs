@@ -50,7 +50,7 @@ fn main() -> ExitCode {
             log(format!("fatal: {error:#}"));
             eprintln!("dispatcher: {error:#}");
             ExitCode::FAILURE
-        },
+        }
     }
 }
 
@@ -69,19 +69,31 @@ fn run(launched_at: Instant) -> Result<()> {
     result
 }
 
-fn run_ui(launched_at: Instant, host: host_colors::HostTerminalInfo, cwd: &std::path::Path) -> Result<()> {
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout())).context("starting ratatui")?;
+fn run_ui(
+    launched_at: Instant,
+    host: host_colors::HostTerminalInfo,
+    cwd: &std::path::Path,
+) -> Result<()> {
+    let mut terminal =
+        Terminal::new(CrosstermBackend::new(stdout())).context("starting ratatui")?;
     let (app_events, events) = mpsc::channel();
     spawn_input_thread(app_events.clone());
     let hook_server = claude_hooks::start_hook_server(app_events.clone())?;
-    let dispatcher_exe = std::env::current_exe().context("finding dispatcher's own executable for claude's hooks")?;
+    let dispatcher_exe = std::env::current_exe()
+        .context("finding dispatcher's own executable for claude's hooks")?;
     let claude_launch = ClaudeLaunch {
         settings_json: claude_hooks::hook_settings_json(&dispatcher_exe),
         socket_path: hook_server.socket_path.clone(),
     };
 
     let size = terminal.size().context("reading the terminal size")?;
-    let mut app = App::new(host, app_events, claude_launch, Rect::new(0, 0, size.width, size.height), cwd);
+    let mut app = App::new(
+        host,
+        app_events,
+        claude_launch,
+        Rect::new(0, 0, size.width, size.height),
+        cwd,
+    );
     let result = run_event_loop(&mut terminal, &mut app, events, launched_at);
     app.shutdown();
     result?;
@@ -99,7 +111,7 @@ fn spawn_input_thread(app_events: Sender<AppEvent>) {
                 Err(error) => {
                     let _ = app_events.send(AppEvent::InputFailed(error.to_string()));
                     return;
-                },
+                }
             };
             if app_events.send(event).is_err() {
                 return;
@@ -108,7 +120,12 @@ fn spawn_input_thread(app_events: Sender<AppEvent>) {
     });
 }
 
-fn run_event_loop(terminal: &mut HostTerminal, app: &mut App, events: Receiver<AppEvent>, launched_at: Instant) -> Result<()> {
+fn run_event_loop(
+    terminal: &mut HostTerminal,
+    app: &mut App,
+    events: Receiver<AppEvent>,
+    launched_at: Instant,
+) -> Result<()> {
     let mut needs_draw = true;
     let mut last_draw: Option<Instant> = None;
     let mut cursor_style = None;
@@ -117,15 +134,21 @@ fn run_event_loop(terminal: &mut HostTerminal, app: &mut App, events: Receiver<A
         let frame_due = last_draw.is_none_or(|drawn| drawn.elapsed() >= FRAME_INTERVAL);
         if needs_draw && frame_due {
             let mut cursor = None;
-            terminal.draw(|frame| cursor = app.draw(frame)).context("drawing the screen")?;
+            terminal
+                .draw(|frame| cursor = app.draw(frame))
+                .context("drawing the screen")?;
             if let Some(placement) = cursor
                 && cursor_style != Some(placement.style)
             {
-                execute!(terminal.backend_mut(), placement.style).context("setting the cursor shape")?;
+                execute!(terminal.backend_mut(), placement.style)
+                    .context("setting the cursor shape")?;
                 cursor_style = Some(placement.style);
             }
             if last_draw.is_none() {
-                log(format!("first frame drawn {} ms after launch", launched_at.elapsed().as_millis()));
+                log(format!(
+                    "first frame drawn {} ms after launch",
+                    launched_at.elapsed().as_millis()
+                ));
             }
             last_draw = Some(Instant::now());
             needs_draw = false;
@@ -142,7 +165,7 @@ fn run_event_loop(terminal: &mut HostTerminal, app: &mut App, events: Receiver<A
                     app.handle(event);
                 }
                 needs_draw = true;
-            },
+            }
             // Nothing happened for a while: redraw anyway so "up 42m" style clocks move.
             Err(RecvTimeoutError::Timeout) => needs_draw = true,
             Err(RecvTimeoutError::Disconnected) => bail!("every event source stopped unexpectedly"),

@@ -20,12 +20,27 @@ pub struct ScreenAreas {
 }
 
 pub fn screen_areas(screen: Rect) -> ScreenAreas {
-    let tab_bar = Rect { height: screen.height.min(1), ..screen };
+    let tab_bar = Rect {
+        height: screen.height.min(1),
+        ..screen
+    };
     let bottom_height = u16::from(screen.height >= 2);
     let body_height = screen.height.saturating_sub(tab_bar.height + bottom_height);
-    let body = Rect { y: screen.y + tab_bar.height, height: body_height, ..screen };
-    let bottom_bar = Rect { y: body.y + body.height, height: bottom_height, ..screen };
-    ScreenAreas { tab_bar, body, bottom_bar }
+    let body = Rect {
+        y: screen.y + tab_bar.height,
+        height: body_height,
+        ..screen
+    };
+    let bottom_bar = Rect {
+        y: body.y + body.height,
+        height: bottom_height,
+        ..screen
+    };
+    ScreenAreas {
+        tab_bar,
+        body,
+        bottom_bar,
+    }
 }
 
 /// An agent view (main pane, plus its shells in a side column) or a standalone
@@ -47,13 +62,28 @@ pub fn pane_areas(body: Rect, with_side: bool) -> PaneAreas {
     let side_columns = if with_side { side_width(body.width) } else { 0 };
     let divider_columns = u16::from(side_columns > 0);
     let main_width = body.width.saturating_sub(side_columns + divider_columns);
-    let (main_header, main) = header_and_pane(Rect { width: main_width, ..body });
+    let (main_header, main) = header_and_pane(Rect {
+        width: main_width,
+        ..body
+    });
     let side = (side_columns > 0).then(|| {
-        let divider = Rect { x: body.x + main_width, width: divider_columns, ..body };
-        let column = Rect { x: divider.x + divider_columns, width: side_columns, ..body };
+        let divider = Rect {
+            x: body.x + main_width,
+            width: divider_columns,
+            ..body
+        };
+        let column = Rect {
+            x: divider.x + divider_columns,
+            width: side_columns,
+            ..body
+        };
         SideColumn { divider, column }
     });
-    PaneAreas { main_header, main, side }
+    PaneAreas {
+        main_header,
+        main,
+        side,
+    }
 }
 
 /// One shell's place in the side column.
@@ -76,7 +106,11 @@ pub struct SideStack {
 
 pub fn side_stack(column: Rect, shells: usize, expanded: usize) -> SideStack {
     let button_height = column.height.min(1);
-    let add_button = Rect { y: column.y + column.height - button_height, height: button_height, ..column };
+    let add_button = Rect {
+        y: column.y + column.height - button_height,
+        height: button_height,
+        ..column
+    };
     let collapsed_rows = collapsed_slot_rows(column.height, shells);
     let expanded_rows = expanded_slot_rows(column.height, shells, collapsed_rows);
     let mut y = column.y;
@@ -84,11 +118,23 @@ pub fn side_stack(column: Rect, shells: usize, expanded: usize) -> SideStack {
     let slots = (0..shells)
         .map(|index| {
             let is_expanded = index == expanded;
-            let wanted = if is_expanded { expanded_rows } else { collapsed_rows };
+            let wanted = if is_expanded {
+                expanded_rows
+            } else {
+                collapsed_rows
+            };
             let rows = wanted.min(bottom - y);
-            let (header, body) = header_and_pane(Rect { y, height: rows, ..column });
+            let (header, body) = header_and_pane(Rect {
+                y,
+                height: rows,
+                ..column
+            });
             y += rows;
-            ShellSlot { header, body, expanded: is_expanded }
+            ShellSlot {
+                header,
+                body,
+                expanded: is_expanded,
+            }
         })
         .collect();
     SideStack { slots, add_button }
@@ -112,7 +158,9 @@ fn collapsed_slot_rows(column_height: u16, shells: usize) -> u16 {
 
 fn expanded_slot_rows(column_height: u16, shells: usize, collapsed_rows: u16) -> u16 {
     let others = shells.saturating_sub(1) as u16;
-    column_height.saturating_sub(1).saturating_sub(others * collapsed_rows)
+    column_height
+        .saturating_sub(1)
+        .saturating_sub(others * collapsed_rows)
 }
 
 fn side_width(total: u16) -> u16 {
@@ -121,8 +169,15 @@ fn side_width(total: u16) -> u16 {
 }
 
 fn header_and_pane(column: Rect) -> (Rect, Rect) {
-    let header = Rect { height: column.height.min(1), ..column };
-    let pane = Rect { y: column.y + header.height, height: column.height.saturating_sub(header.height), ..column };
+    let header = Rect {
+        height: column.height.min(1),
+        ..column
+    };
+    let pane = Rect {
+        y: column.y + header.height,
+        height: column.height.saturating_sub(header.height),
+        ..column
+    };
     (header, pane)
 }
 
@@ -134,9 +189,19 @@ pub struct OverviewAreas {
 
 pub fn overview_areas(body: Rect) -> OverviewAreas {
     let strip_height = body.height.min(1);
-    let agents = Rect { height: body.height - strip_height, ..body };
-    let terminals_strip = Rect { y: agents.y + agents.height, height: strip_height, ..body };
-    OverviewAreas { agents, terminals_strip }
+    let agents = Rect {
+        height: body.height - strip_height,
+        ..body
+    };
+    let terminals_strip = Rect {
+        y: agents.y + agents.height,
+        height: strip_height,
+        ..body
+    };
+    OverviewAreas {
+        agents,
+        terminals_strip,
+    }
 }
 
 #[cfg(test)]
@@ -158,12 +223,18 @@ mod tests {
         assert_eq!(side.column, Rect::new(100, 1, 60, 46));
         assert_eq!(side.divider, Rect::new(99, 1, 1, 46));
         assert_eq!(areas.main, Rect::new(0, 2, 99, 45));
-        assert_eq!(areas.main.width + side.divider.width + side.column.width, 160);
+        assert_eq!(
+            areas.main.width + side.divider.width + side.column.width,
+            160
+        );
     }
 
     /// The side column of a 160×48 screen (46 rows under the tab bar, above the key bar).
     fn side_column_160x48() -> Rect {
-        pane_areas(screen_areas(Rect::new(0, 0, 160, 48)).body, true).side.unwrap().column
+        pane_areas(screen_areas(Rect::new(0, 0, 160, 48)).body, true)
+            .side
+            .unwrap()
+            .column
     }
 
     #[test]
@@ -187,8 +258,12 @@ mod tests {
             let slot = stack.slots[expanded];
             assert!(slot.expanded);
             assert_eq!((slot.body.width, slot.body.height), size);
-            let collapsed: Vec<u16> =
-                stack.slots.iter().filter(|slot| !slot.expanded).map(|slot| slot.header.height + slot.body.height).collect();
+            let collapsed: Vec<u16> = stack
+                .slots
+                .iter()
+                .filter(|slot| !slot.expanded)
+                .map(|slot| slot.header.height + slot.body.height)
+                .collect();
             assert_eq!(collapsed, vec![5, 5]);
         }
     }
@@ -197,11 +272,18 @@ mod tests {
     fn a_short_column_collapses_shells_to_headers_without_underflow() {
         let column = Rect::new(100, 1, 60, 12);
         let stack = side_stack(column, 4, 0);
-        let collapsed: Vec<u16> = stack.slots[1..].iter().map(|slot| slot.header.height + slot.body.height).collect();
+        let collapsed: Vec<u16> = stack.slots[1..]
+            .iter()
+            .map(|slot| slot.header.height + slot.body.height)
+            .collect();
         assert_eq!(collapsed, vec![1, 1, 1]);
         assert_eq!(shell_pane_size(column, 4), (60, 7));
         let tiny = side_stack(Rect::new(0, 0, 20, 2), 5, 2);
-        assert!(tiny.slots.iter().all(|slot| slot.header.y + slot.header.height + slot.body.height <= 2));
+        assert!(
+            tiny.slots
+                .iter()
+                .all(|slot| slot.header.y + slot.header.height + slot.body.height <= 2)
+        );
     }
 
     #[test]

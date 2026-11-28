@@ -1,0 +1,43 @@
+# Standard Rust checks on every push to master and every pull request.
+# The steps stop at the first failure, cheapest first, so a formatting slip fails in seconds.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# A newer push to the same branch or pull request cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: format, lint, build, test
+    # dispatcher targets macOS (iTerm2) and uses Unix PTYs and sockets.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build --locked --release
+
+      # Unit tests in src/ and integration tests in tests/ (none yet; picked up when added).
+      - name: Unit and integration tests
+        run: cargo test --locked

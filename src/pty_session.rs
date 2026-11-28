@@ -82,12 +82,18 @@ impl ChildProcess {
 /// can't flush its output to the terminal can't finish exiting.
 pub fn stop_children(children: Vec<ChildProcess>) {
     for (signal, signal_name, grace) in STOP_ESCALATION {
-        let running: Vec<&ChildProcess> = children.iter().filter(|child| !child.has_exited()).collect();
+        let running: Vec<&ChildProcess> = children
+            .iter()
+            .filter(|child| !child.has_exited())
+            .collect();
         if running.is_empty() {
             break;
         }
         for child in &running {
-            log(format!("stopping {} (pid {}) with {signal_name}", child.label, child.pid));
+            log(format!(
+                "stopping {} (pid {}) with {signal_name}",
+                child.label, child.pid
+            ));
             child.signal(signal);
         }
         let deadline = Instant::now() + grace;
@@ -97,7 +103,10 @@ pub fn stop_children(children: Vec<ChildProcess>) {
     }
     for child in children {
         if !child.has_exited() {
-            log(format!("{} (pid {}) is still running after SIGKILL", child.label, child.pid));
+            log(format!(
+                "{} (pid {}) is still running after SIGKILL",
+                child.label, child.pid
+            ));
             continue;
         }
         // Dropping the finished reader's result closes the PTY.
@@ -116,10 +125,22 @@ pub struct PtySession {
 }
 
 impl PtySession {
-    pub fn spawn(id: SessionId, spec: &SpawnSpec, size: PaneSize, app_events: Sender<AppEvent>) -> Result<Self> {
+    pub fn spawn(
+        id: SessionId,
+        spec: &SpawnSpec,
+        size: PaneSize,
+        app_events: Sender<AppEvent>,
+    ) -> Result<Self> {
         let proxy = PtyEventProxy::new(id, app_events);
-        let config = Config { kitty_keyboard: true, ..Config::default() };
-        let term = Arc::new(FairMutex::new(Term::new(config, &size.term_size(), proxy.clone())));
+        let config = Config {
+            kitty_keyboard: true,
+            ..Config::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(
+            config,
+            &size.term_size(),
+            proxy.clone(),
+        )));
         if let Some(preface) = &spec.preface {
             // Safe to write directly: the PTY reader hasn't started yet.
             let mut parser: Processor = Processor::new();
@@ -132,15 +153,27 @@ impl PtySession {
             drain_on_exit: false,
             env: spec.env.clone(),
         };
-        let pty = tty::new(&options, size.window_size(), id).with_context(|| format!("starting {}", spec.describe()))?;
+        let pty = tty::new(&options, size.window_size(), id)
+            .with_context(|| format!("starting {}", spec.describe()))?;
         let pid = pty.child().id() as libc::pid_t;
         let event_loop = EventLoop::new(term.clone(), proxy, pty, false, false)
             .with_context(|| format!("starting the PTY reader for {}", spec.describe()))?;
         let pty_loop = event_loop.channel();
         let reader = event_loop.spawn();
-        let child = ChildProcess { label: spec.display_command.clone(), pid, reader };
+        let child = ChildProcess {
+            label: spec.display_command.clone(),
+            pid,
+            reader,
+        };
 
-        Ok(Self { id, term, pty_loop, child: Some(child), size, exit: None })
+        Ok(Self {
+            id,
+            term,
+            pty_loop,
+            child: Some(child),
+            size,
+            exit: None,
+        })
     }
 
     pub fn term(&self) -> &Arc<FairMutex<EmulatedTerminal>> {

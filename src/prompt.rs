@@ -15,7 +15,10 @@ pub struct TextField {
 
 impl TextField {
     pub fn with_text(text: &str) -> Self {
-        Self { text: text.to_string(), cursor: text.chars().count() }
+        Self {
+            text: text.to_string(),
+            cursor: text.chars().count(),
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -33,28 +36,28 @@ impl TextField {
             KeyCode::Char('u') if control => {
                 self.text.clear();
                 self.cursor = 0;
-            },
+            }
             KeyCode::Char('a') if control => self.cursor = 0,
             KeyCode::Char('e') if control => self.cursor = self.char_count(),
             KeyCode::Char(c) if !control => {
                 let index = self.byte_index(self.cursor);
                 self.text.insert(index, c);
                 self.cursor += 1;
-            },
+            }
             KeyCode::Backspace if self.cursor > 0 => {
                 self.cursor -= 1;
                 let index = self.byte_index(self.cursor);
                 self.text.remove(index);
-            },
+            }
             KeyCode::Delete if self.cursor < self.char_count() => {
                 let index = self.byte_index(self.cursor);
                 self.text.remove(index);
-            },
+            }
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.char_count()),
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.char_count(),
-            KeyCode::Backspace | KeyCode::Delete => {},
+            KeyCode::Backspace | KeyCode::Delete => {}
             _ => return false,
         }
         true
@@ -73,7 +76,10 @@ impl TextField {
     }
 
     fn byte_index(&self, char_index: usize) -> usize {
-        self.text.char_indices().nth(char_index).map_or(self.text.len(), |(index, _)| index)
+        self.text
+            .char_indices()
+            .nth(char_index)
+            .map_or(self.text.len(), |(index, _)| index)
     }
 }
 
@@ -115,7 +121,9 @@ pub struct NewTerminalForm {
 
 impl NewTerminalForm {
     pub fn linked_agent(&self) -> Option<ItemId> {
-        self.link_choices.get(self.link_index).and_then(|choice| choice.agent)
+        self.link_choices
+            .get(self.link_index)
+            .and_then(|choice| choice.agent)
     }
 }
 
@@ -200,27 +208,42 @@ impl Prompt {
                         AgentField::Directory => form.directory.handle_key(key),
                     };
                 }
-            },
+            }
             PromptKind::NewTerminal(form) => {
                 if switches_field {
-                    const ORDER: [TerminalField; 3] = [TerminalField::Command, TerminalField::Directory, TerminalField::Link];
-                    let position = ORDER.iter().position(|field| *field == form.focus).unwrap_or(0);
-                    let next = if backwards { position + ORDER.len() - 1 } else { position + 1 };
+                    const ORDER: [TerminalField; 3] = [
+                        TerminalField::Command,
+                        TerminalField::Directory,
+                        TerminalField::Link,
+                    ];
+                    let position = ORDER
+                        .iter()
+                        .position(|field| *field == form.focus)
+                        .unwrap_or(0);
+                    let next = if backwards {
+                        position + ORDER.len() - 1
+                    } else {
+                        position + 1
+                    };
                     form.focus = ORDER[next % ORDER.len()];
                 } else {
                     match form.focus {
                         TerminalField::Command => {
                             form.command.handle_key(key);
-                        },
+                        }
                         TerminalField::Directory => {
                             form.directory.handle_key(key);
-                        },
-                        TerminalField::Link => cycle_on_arrows(key, &mut form.link_index, form.link_choices.len()),
+                        }
+                        TerminalField::Link => {
+                            cycle_on_arrows(key, &mut form.link_index, form.link_choices.len())
+                        }
                     }
                 }
-            },
-            PromptKind::LinkTerminal(form) => cycle_on_arrows(key, &mut form.index, form.choices.len()),
-            PromptKind::Confirm(_) => {},
+            }
+            PromptKind::LinkTerminal(form) => {
+                cycle_on_arrows(key, &mut form.index, form.choices.len())
+            }
+            PromptKind::Confirm(_) => {}
         }
         PromptOutcome::Editing
     }
@@ -251,7 +274,7 @@ fn cycle_on_arrows(key: &KeyEvent, index: &mut usize, count: usize) {
     match key.code {
         KeyCode::Right | KeyCode::Down | KeyCode::Char(' ') => *index = (*index + 1) % count,
         KeyCode::Left | KeyCode::Up => *index = (*index + count - 1) % count,
-        _ => {},
+        _ => {}
     }
 }
 
@@ -294,8 +317,14 @@ mod tests {
             command: TextField::default(),
             directory: TextField::with_text("~"),
             link_choices: vec![
-                LinkChoice { agent: Some(7), label: "api".into() },
-                LinkChoice { agent: None, label: "none".into() },
+                LinkChoice {
+                    agent: Some(7),
+                    label: "api".into(),
+                },
+                LinkChoice {
+                    agent: None,
+                    label: "none".into(),
+                },
             ],
             link_index: 0,
             focus: TerminalField::Command,
@@ -308,28 +337,54 @@ mod tests {
         prompt.handle_key(&press(KeyCode::Tab));
         prompt.handle_key(&press(KeyCode::Tab));
         prompt.handle_key(&press(KeyCode::Right));
-        let PromptKind::NewTerminal(form) = &prompt.kind else { unreachable!() };
+        let PromptKind::NewTerminal(form) = &prompt.kind else {
+            unreachable!()
+        };
         assert_eq!(form.focus, TerminalField::Link);
         assert_eq!(form.linked_agent(), None);
         prompt.handle_key(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-        let PromptKind::NewTerminal(form) = &prompt.kind else { unreachable!() };
+        let PromptKind::NewTerminal(form) = &prompt.kind else {
+            unreachable!()
+        };
         assert_eq!(form.focus, TerminalField::Directory);
     }
 
     #[test]
     fn enter_submits_and_escape_cancels() {
         let mut prompt = terminal_prompt();
-        assert_eq!(prompt.handle_key(&press(KeyCode::Char('l'))), PromptOutcome::Editing);
-        assert_eq!(prompt.handle_key(&press(KeyCode::Enter)), PromptOutcome::Submitted);
-        assert_eq!(prompt.handle_key(&press(KeyCode::Esc)), PromptOutcome::Cancelled);
+        assert_eq!(
+            prompt.handle_key(&press(KeyCode::Char('l'))),
+            PromptOutcome::Editing
+        );
+        assert_eq!(
+            prompt.handle_key(&press(KeyCode::Enter)),
+            PromptOutcome::Submitted
+        );
+        assert_eq!(
+            prompt.handle_key(&press(KeyCode::Esc)),
+            PromptOutcome::Cancelled
+        );
     }
 
     #[test]
     fn confirmations_answer_to_y_and_n() {
-        let confirm = Confirmation { question: "quit?".into(), confirm_label: "quit".into(), action: ConfirmAction::Quit };
+        let confirm = Confirmation {
+            question: "quit?".into(),
+            confirm_label: "quit".into(),
+            action: ConfirmAction::Quit,
+        };
         let mut prompt = Prompt::new(PromptKind::Confirm(confirm));
-        assert_eq!(prompt.handle_key(&press(KeyCode::Char('x'))), PromptOutcome::Editing);
-        assert_eq!(prompt.handle_key(&press(KeyCode::Char('n'))), PromptOutcome::Cancelled);
-        assert_eq!(prompt.handle_key(&press(KeyCode::Char('y'))), PromptOutcome::Submitted);
+        assert_eq!(
+            prompt.handle_key(&press(KeyCode::Char('x'))),
+            PromptOutcome::Editing
+        );
+        assert_eq!(
+            prompt.handle_key(&press(KeyCode::Char('n'))),
+            PromptOutcome::Cancelled
+        );
+        assert_eq!(
+            prompt.handle_key(&press(KeyCode::Char('y'))),
+            PromptOutcome::Submitted
+        );
     }
 }

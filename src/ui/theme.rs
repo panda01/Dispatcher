@@ -52,5 +52,8 @@ pub fn alert() -> Style {
 
 /// Dark bold text on the alert color: the waiting badge, banner and needs-input headers.
 pub fn on_alert() -> Style {
-    Style::new().fg(ON_ALERT).bg(ALERT).add_modifier(Modifier::BOLD)
+    Style::new()
+        .fg(ON_ALERT)
+        .bg(ALERT)
+        .add_modifier(Modifier::BOLD)
 }

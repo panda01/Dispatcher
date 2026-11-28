@@ -14,7 +14,10 @@ pub struct PtyEventProxy {
 
 impl PtyEventProxy {
     pub fn new(session_id: SessionId, app_events: Sender<AppEvent>) -> Self {
-        Self { session_id, app_events }
+        Self {
+            session_id,
+            app_events,
+        }
     }
 }
 

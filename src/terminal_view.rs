@@ -19,13 +19,20 @@ pub struct CursorPlacement {
 
 /// Draws the terminal's current view into `area`. Returns the cursor placement
 /// when the program shows a cursor inside the visible area.
-pub fn render_terminal<T: EventListener>(term: &Term<T>, area: Rect, buf: &mut Buffer) -> Option<CursorPlacement> {
+pub fn render_terminal<T: EventListener>(
+    term: &Term<T>,
+    area: Rect,
+    buf: &mut Buffer,
+) -> Option<CursorPlacement> {
     draw_screen_rows(term, area, buf, 0);
     let content = term.renderable_content();
     let cursor = content.cursor;
     let row = cursor.point.line.0 + content.display_offset as i32;
     let column = cursor.point.column.0 as u16;
-    let visible = cursor.shape != CursorShape::Hidden && row >= 0 && (row as u16) < area.height && column < area.width;
+    let visible = cursor.shape != CursorShape::Hidden
+        && row >= 0
+        && (row as u16) < area.height
+        && column < area.width;
     visible.then(|| CursorPlacement {
         position: Position::new(area.x + column, area.y + row as u16),
         style: cursor_style(cursor.shape, term.cursor_style().blinking),
@@ -41,7 +48,12 @@ pub fn render_terminal_tail<T: EventListener>(term: &Term<T>, area: Rect, buf: &
 }
 
 /// Draws screen rows `first_row..first_row + area.height` into `area`.
-fn draw_screen_rows<T: EventListener>(term: &Term<T>, area: Rect, buf: &mut Buffer, first_row: i32) {
+fn draw_screen_rows<T: EventListener>(
+    term: &Term<T>,
+    area: Rect,
+    buf: &mut Buffer,
+    first_row: i32,
+) {
     let content = term.renderable_content();
     let display_offset = content.display_offset as i32;
     let colors = content.colors;
@@ -56,7 +68,9 @@ fn draw_screen_rows<T: EventListener>(term: &Term<T>, area: Rect, buf: &mut Buff
             // The wide character to the left already covers this cell.
             continue;
         }
-        let Some(cell) = buf.cell_mut((area.x + column as u16, area.y + row as u16)) else { continue };
+        let Some(cell) = buf.cell_mut((area.x + column as u16, area.y + row as u16)) else {
+            continue;
+        };
         cell.set_symbol(&cell_symbol(grid_cell));
         cell.set_style(cell_style(grid_cell, colors));
     }
@@ -77,7 +91,10 @@ fn last_content_row<T: EventListener>(term: &Term<T>) -> i32 {
 }
 
 fn cell_symbol(cell: &GridCell) -> String {
-    if cell.flags.intersects(Flags::HIDDEN | Flags::LEADING_WIDE_CHAR_SPACER) {
+    if cell
+        .flags
+        .intersects(Flags::HIDDEN | Flags::LEADING_WIDE_CHAR_SPACER)
+    {
         return " ".to_string();
     }
     let mut symbol = String::new();
@@ -104,7 +121,10 @@ fn cell_style(cell: &GridCell, colors: &Colors) -> Style {
             modifiers |= modifier;
         }
     }
-    Style::default().fg(to_host_color(cell.fg, colors)).bg(to_host_color(cell.bg, colors)).add_modifier(modifiers)
+    Style::default()
+        .fg(to_host_color(cell.fg, colors))
+        .bg(to_host_color(cell.bg, colors))
+        .add_modifier(modifiers)
 }
 
 /// Maps an emulator color to what we tell iTerm2 to draw. Palette colors stay
@@ -172,7 +192,13 @@ mod tests {
 
     fn rows(buf: &Buffer, area: Rect) -> Vec<String> {
         (area.y..area.y + area.height)
-            .map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string())
+            .map(|y| {
+                (area.x..area.x + area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
             .collect()
     }
 
@@ -191,23 +217,45 @@ mod tests {
         let area = Rect::new(0, 0, 30, 4);
         let mut buf = Buffer::empty(area);
         render_terminal_tail(&term, area, &mut buf);
-        assert_eq!(rows(&buf, area), vec!["$ ls /nope", "ls: /nope: No such file", "", ""]);
+        assert_eq!(
+            rows(&buf, area),
+            vec!["$ ls /nope", "ls: /nope: No such file", "", ""]
+        );
     }
 
     #[test]
     fn named_ansi_colors_stay_palette_references() {
         let colors = Colors::default();
-        assert_eq!(to_host_color(GridColor::Named(NamedColor::Red), &colors), Color::Indexed(1));
-        assert_eq!(to_host_color(GridColor::Named(NamedColor::BrightWhite), &colors), Color::Indexed(15));
-        assert_eq!(to_host_color(GridColor::Named(NamedColor::Foreground), &colors), Color::Reset);
-        assert_eq!(to_host_color(GridColor::Named(NamedColor::Background), &colors), Color::Reset);
-        assert_eq!(to_host_color(GridColor::Indexed(208), &colors), Color::Indexed(208));
+        assert_eq!(
+            to_host_color(GridColor::Named(NamedColor::Red), &colors),
+            Color::Indexed(1)
+        );
+        assert_eq!(
+            to_host_color(GridColor::Named(NamedColor::BrightWhite), &colors),
+            Color::Indexed(15)
+        );
+        assert_eq!(
+            to_host_color(GridColor::Named(NamedColor::Foreground), &colors),
+            Color::Reset
+        );
+        assert_eq!(
+            to_host_color(GridColor::Named(NamedColor::Background), &colors),
+            Color::Reset
+        );
+        assert_eq!(
+            to_host_color(GridColor::Indexed(208), &colors),
+            Color::Indexed(208)
+        );
     }
 
     #[test]
     fn colors_redefined_by_the_program_win() {
         let mut colors = Colors::default();
-        colors[NamedColor::Background] = Some(alacritty_terminal::vte::ansi::Rgb { r: 1, g: 2, b: 3 });
-        assert_eq!(to_host_color(GridColor::Named(NamedColor::Background), &colors), Color::Rgb(1, 2, 3));
+        colors[NamedColor::Background] =
+            Some(alacritty_terminal::vte::ansi::Rgb { r: 1, g: 2, b: 3 });
+        assert_eq!(
+            to_host_color(GridColor::Named(NamedColor::Background), &colors),
+            Color::Rgb(1, 2, 3)
+        );
     }
 }

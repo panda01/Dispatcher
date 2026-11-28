@@ -53,7 +53,8 @@ impl SpawnSpec {
 /// session picker can't block them; PATH set up by `.zshrc` (nvm, ~/.local/bin)
 /// still arrives through dispatcher's own environment.
 pub fn shell_spec(cwd: &Path, command: Option<&str>) -> Result<SpawnSpec> {
-    let shell = std::env::var("SHELL").context("$SHELL is not set, so dispatcher can't start a terminal")?;
+    let shell = std::env::var("SHELL")
+        .context("$SHELL is not set, so dispatcher can't start a terminal")?;
     let args = match command {
         None => vec!["-l".to_string()],
         Some(command) => vec!["-l".into(), "-c".into(), command.to_string()],
@@ -70,7 +71,9 @@ pub fn claude_spec(cwd: &Path, args: Vec<String>, extra_env: HashMap<String, Str
 }
 
 fn inherited_var_names() -> Vec<String> {
-    std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()).collect()
+    std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .collect()
 }
 
 /// Wraps `program` in `/usr/bin/env -u VAR ...` so host-terminal variables are
@@ -82,15 +85,25 @@ fn build_spec(
     extra_env: HashMap<String, String>,
     inherited_var_names: Vec<String>,
 ) -> SpawnSpec {
-    let mut removed_vars: Vec<String> = VARS_ADDED_BY_ALACRITTY.iter().map(|name| name.to_string()).collect();
+    let mut removed_vars: Vec<String> = VARS_ADDED_BY_ALACRITTY
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
     let mut inherited_host_vars: Vec<String> = inherited_var_names
         .into_iter()
-        .filter(|name| HOST_TERMINAL_VAR_PREFIXES.iter().any(|prefix| name.starts_with(prefix)))
+        .filter(|name| {
+            HOST_TERMINAL_VAR_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
         .collect();
     inherited_host_vars.sort();
     removed_vars.extend(inherited_host_vars);
 
-    let display_command = std::iter::once(program.to_string()).chain(program_args.iter().cloned()).collect::<Vec<_>>().join(" ");
+    let display_command = std::iter::once(program.to_string())
+        .chain(program_args.iter().cloned())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut args = Vec::new();
     for name in removed_vars {
         args.push("-u".to_string());
@@ -106,7 +119,14 @@ fn build_spec(
     ]);
     env.extend(extra_env);
 
-    SpawnSpec { program: ENV_PROGRAM.to_string(), args, cwd: cwd.to_path_buf(), env, display_command, preface: None }
+    SpawnSpec {
+        program: ENV_PROGRAM.to_string(),
+        args,
+        cwd: cwd.to_path_buf(),
+        env,
+        display_command,
+        preface: None,
+    }
 }
 
 #[cfg(test)]
@@ -124,14 +144,33 @@ mod tests {
             vec!["-l".into()],
             Path::new("/tmp"),
             HashMap::new(),
-            names(&["HOME", "TMUX", "TMUX_PANE", "ITERM_SESSION_ID", "PATH", "__CFBundleIdentifier"]),
+            names(&[
+                "HOME",
+                "TMUX",
+                "TMUX_PANE",
+                "ITERM_SESSION_ID",
+                "PATH",
+                "__CFBundleIdentifier",
+            ]),
         );
         assert_eq!(spec.program, "/usr/bin/env");
         assert_eq!(
             spec.args,
             names(&[
-                "-u", "ALACRITTY_WINDOW_ID", "-u", "WINDOWID", "-u", "ITERM_SESSION_ID", "-u", "TMUX", "-u", "TMUX_PANE",
-                "-u", "__CFBundleIdentifier", "/bin/zsh", "-l",
+                "-u",
+                "ALACRITTY_WINDOW_ID",
+                "-u",
+                "WINDOWID",
+                "-u",
+                "ITERM_SESSION_ID",
+                "-u",
+                "TMUX",
+                "-u",
+                "TMUX_PANE",
+                "-u",
+                "__CFBundleIdentifier",
+                "/bin/zsh",
+                "-l",
             ])
         );
     }
@@ -148,7 +187,13 @@ mod tests {
 
     #[test]
     fn describe_shows_the_real_command() {
-        let spec = build_spec("claude", vec!["--resume".into(), "x".into()], Path::new("/tmp"), HashMap::new(), vec![]);
+        let spec = build_spec(
+            "claude",
+            vec!["--resume".into(), "x".into()],
+            Path::new("/tmp"),
+            HashMap::new(),
+            vec![],
+        );
         assert_eq!(spec.describe(), "`claude --resume x` in /tmp");
     }
 }

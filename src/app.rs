@@ -9,7 +9,9 @@ use std::time::Instant;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use anyhow::Result;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
@@ -21,8 +23,8 @@ use crate::input_encoding::{WheelDirection, encode_key, encode_paste, encode_whe
 use crate::logging::log;
 use crate::paths::{display_path, resolve_directory};
 use crate::prompt::{
-    AgentField, ConfirmAction, Confirmation, LinkChoice, LinkTerminalForm, NewAgentForm, NewTerminalForm, Prompt, PromptKind,
-    PromptOutcome, TerminalField, TextField,
+    AgentField, ConfirmAction, Confirmation, LinkChoice, LinkTerminalForm, NewAgentForm,
+    NewTerminalForm, Prompt, PromptKind, PromptOutcome, TerminalField, TextField,
 };
 use crate::pty_session::{PaneSize, PtySession, stop_children};
 use crate::spawn_spec::{SpawnSpec, claude_spec, shell_spec};
@@ -46,9 +48,14 @@ pub enum PaneFocus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Overview,
-    Agent { agent: ItemId, focus: PaneFocus },
+    Agent {
+        agent: ItemId,
+        focus: PaneFocus,
+    },
     /// A terminal that isn't linked to any agent, full width.
-    Terminal { terminal: ItemId },
+    Terminal {
+        terminal: ItemId,
+    },
 }
 
 /// Everything a key or a click can ask for.
@@ -164,13 +171,13 @@ impl App {
             AppEvent::InputFailed(message) => {
                 self.fatal_error = Some(format!("reading the keyboard failed: {message}"));
                 self.should_quit = true;
-            },
-            AppEvent::Redraw => {},
+            }
+            AppEvent::Redraw => {}
             AppEvent::PtyWrite(session, bytes) => {
                 if let Some(process) = self.process_for_session(session) {
                     process.pty.write(bytes);
                 }
-            },
+            }
             AppEvent::ColorRequest(session, index, format_reply) => {
                 let host = self.host;
                 if let Some(process) = self.process_for_session(session) {
@@ -178,13 +185,13 @@ impl App {
                     let color = program_color.unwrap_or_else(|| host.color_for_index(index));
                     process.pty.write(format_reply(color).into_bytes());
                 }
-            },
+            }
             AppEvent::TextAreaSizeRequest(session, format_reply) => {
                 if let Some(process) = self.process_for_session(session) {
                     let reply = format_reply(process.pty.size().window_size());
                     process.pty.write(reply.into_bytes());
                 }
-            },
+            }
             AppEvent::ChildExited(session, code) => {
                 if let Some(process) = self.process_for_session(session) {
                     // alacritty reports the exit twice (with and without a status); keep the status.
@@ -196,21 +203,27 @@ impl App {
                     }
                     process.exited_at.get_or_insert_with(Instant::now);
                 }
-            },
+            }
             AppEvent::Title(session, title) => {
                 if self.log_hooks {
                     log(format!("title from session {session}: {title:?}"));
                 }
-                if let Some(activity) = self.item_for_session(session).and_then(|agent| self.activities.get_mut(&agent)) {
+                if let Some(activity) = self
+                    .item_for_session(session)
+                    .and_then(|agent| self.activities.get_mut(&agent))
+                {
                     activity.apply_title(&title);
                 }
-            },
+            }
             AppEvent::ClaudeHook(session, event) => {
                 // Hooks from a process that has since been replaced or closed are ignored.
-                if let Some(activity) = self.item_for_session(session).and_then(|agent| self.activities.get_mut(&agent)) {
+                if let Some(activity) = self
+                    .item_for_session(session)
+                    .and_then(|agent| self.activities.get_mut(&agent))
+                {
                     activity.apply(&event);
                 }
-            },
+            }
         }
     }
 
@@ -226,7 +239,11 @@ impl App {
 
     /// Stops every child before the app exits.
     pub fn shutdown(&mut self) {
-        let children = self.processes.values_mut().filter_map(|process| process.pty.take_child()).collect();
+        let children = self
+            .processes
+            .values_mut()
+            .filter_map(|process| process.pty.take_child())
+            .collect();
         stop_children(children);
     }
 
@@ -234,8 +251,13 @@ impl App {
         match self.processes.get(&item) {
             None => ProcessStatus::NotStarted,
             Some(process) => match process.pty.exit {
-                Some(code) => ProcessStatus::Exited { code, since: process.exited_at.unwrap_or(process.started_at) },
-                None => ProcessStatus::Running { since: process.started_at },
+                Some(code) => ProcessStatus::Exited {
+                    code,
+                    since: process.exited_at.unwrap_or(process.started_at),
+                },
+                None => ProcessStatus::Running {
+                    since: process.started_at,
+                },
             },
         }
     }
@@ -247,7 +269,12 @@ impl App {
             .agents
             .iter()
             .filter(|agent| matches!(self.process_status(agent.id), ProcessStatus::Running { .. }))
-            .filter_map(|agent| self.activities.get(&agent.id).filter(|activity| activity.needs_input()).map(|activity| (agent.id, activity.since)))
+            .filter_map(|agent| {
+                self.activities
+                    .get(&agent.id)
+                    .filter(|activity| activity.needs_input())
+                    .map(|activity| (agent.id, activity.since))
+            })
             .collect();
         waiting.sort_by_key(|(_, since)| *since);
         waiting.into_iter().map(|(agent, _)| agent).collect()
@@ -270,7 +297,11 @@ impl App {
         self.waiting_agents()
             .into_iter()
             .filter(|agent| Some(*agent) != viewed)
-            .filter_map(|agent| self.activities.get(&agent).map(|activity| (agent, activity)))
+            .filter_map(|agent| {
+                self.activities
+                    .get(&agent)
+                    .map(|activity| (agent, activity))
+            })
             .find(|(agent, activity)| self.dismissed_alerts.get(agent) != Some(&activity.since))
     }
 
@@ -284,26 +315,47 @@ impl App {
         match self.view {
             View::Overview => None,
             View::Terminal { terminal } => Some(terminal),
-            View::Agent { agent, focus: PaneFocus::Shell(terminal) } => {
-                let still_linked = self.workspace.terminal(terminal).is_some_and(|shell| shell.linked_agent == Some(agent));
+            View::Agent {
+                agent,
+                focus: PaneFocus::Shell(terminal),
+            } => {
+                let still_linked = self
+                    .workspace
+                    .terminal(terminal)
+                    .is_some_and(|shell| shell.linked_agent == Some(agent));
                 Some(if still_linked { terminal } else { agent })
-            },
-            View::Agent { agent, focus: PaneFocus::Main } => Some(agent),
+            }
+            View::Agent {
+                agent,
+                focus: PaneFocus::Main,
+            } => Some(agent),
         }
     }
 
     /// The shell shown expanded next to `agent`: the last one focused, else the first.
     pub fn expanded_shell_of(&self, agent: ItemId) -> Option<ItemId> {
         let shells = self.workspace.linked_terminals(agent);
-        let remembered = self.expanded_shells.get(&agent).filter(|shell| shells.iter().any(|linked| linked.id == **shell));
-        remembered.copied().or_else(|| shells.first().map(|shell| shell.id))
+        let remembered = self
+            .expanded_shells
+            .get(&agent)
+            .filter(|shell| shells.iter().any(|linked| linked.id == **shell));
+        remembered
+            .copied()
+            .or_else(|| shells.first().map(|shell| shell.id))
     }
 
     /// Where ⌃⇧T goes next in the agent view: agent → shell 1 → shell 2 → … → agent.
     pub fn next_focus(&self) -> Option<PaneFocus> {
-        let View::Agent { agent, focus } = self.view else { return None };
+        let View::Agent { agent, focus } = self.view else {
+            return None;
+        };
         let mut stops = vec![PaneFocus::Main];
-        stops.extend(self.workspace.linked_terminals(agent).iter().map(|shell| PaneFocus::Shell(shell.id)));
+        stops.extend(
+            self.workspace
+                .linked_terminals(agent)
+                .iter()
+                .map(|shell| PaneFocus::Shell(shell.id)),
+        );
         if stops.len() < 2 {
             return None;
         }
@@ -313,16 +365,23 @@ impl App {
 
     fn overview_items(&self) -> Vec<ItemId> {
         let agents = self.workspace.agents.iter().map(|agent| agent.id);
-        agents.chain(self.workspace.terminals.iter().map(|terminal| terminal.id)).collect()
+        agents
+            .chain(self.workspace.terminals.iter().map(|terminal| terminal.id))
+            .collect()
     }
 
     /// The agent or terminal whose current process is `session`.
     fn item_for_session(&self, session: SessionId) -> Option<ItemId> {
-        self.processes.iter().find(|(_, process)| process.pty.id == session).map(|(item, _)| *item)
+        self.processes
+            .iter()
+            .find(|(_, process)| process.pty.id == session)
+            .map(|(item, _)| *item)
     }
 
     fn process_for_session(&mut self, session: SessionId) -> Option<&mut Process> {
-        self.processes.values_mut().find(|process| process.pty.id == session)
+        self.processes
+            .values_mut()
+            .find(|process| process.pty.id == session)
     }
 
     // ---- input -------------------------------------------------------------
@@ -330,21 +389,24 @@ impl App {
     fn handle_input(&mut self, input: Event) {
         match input {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
-            Event::Key(_) => {},
+            Event::Key(_) => {}
             Event::Paste(text) => self.handle_paste(&text),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Resize(columns, lines) => {
                 self.screen = Rect::new(0, 0, columns, lines);
                 self.cell_pixels = host_cell_pixels().unwrap_or(FALLBACK_CELL_PIXELS);
                 self.sync_pane_sizes();
-            },
-            Event::FocusGained | Event::FocusLost => {},
+            }
+            Event::FocusGained | Event::FocusLost => {}
         }
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
         if self.log_keys {
-            log(format!("key {:?} modifiers {:?} kind {:?}", key.code, key.modifiers, key.kind));
+            log(format!(
+                "key {:?} modifiers {:?} kind {:?}",
+                key.code, key.modifiers, key.kind
+            ));
         }
         self.notice = None;
         if self.prompt.is_some() {
@@ -374,7 +436,10 @@ impl App {
             'n' => Some(Command::NextWaiting),
             't' => Some(Command::ToggleFocus),
             'b' => Some(Command::NewTerminal),
-            'w' => self.focused_item().or_else(|| self.selected_overview_item()).map(Command::Close),
+            'w' => self
+                .focused_item()
+                .or_else(|| self.selected_overview_item())
+                .map(Command::Close),
             _ => None,
         }
     }
@@ -386,7 +451,7 @@ impl App {
                 if let Some(item) = self.selected_overview_item() {
                     self.run(Command::Open(item));
                 }
-            },
+            }
             KeyCode::Tab => self.run(Command::NextWaiting),
             KeyCode::Char(digit @ '1'..='3') => self.quick_answer(digit),
             KeyCode::Char('n') => self.run(Command::NewAgent),
@@ -395,27 +460,31 @@ impl App {
                 if let Some(item) = self.selected_overview_item() {
                     self.run(Command::Close(item));
                 }
-            },
+            }
             KeyCode::Char('q') => self.run(Command::Quit),
             KeyCode::Up | KeyCode::Left | KeyCode::Char('k' | 'h') if item_count > 0 => {
                 self.overview_selection = (self.overview_selection + item_count - 1) % item_count;
-            },
+            }
             KeyCode::Down | KeyCode::Right | KeyCode::Char('j' | 'l') if item_count > 0 => {
                 self.overview_selection = (self.overview_selection + 1) % item_count;
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
 
     fn handle_pane_key(&mut self, key: &KeyEvent) {
-        let Some(item) = self.focused_item() else { return };
+        let Some(item) = self.focused_item() else {
+            return;
+        };
         if matches!(self.process_status(item), ProcessStatus::Exited { .. }) {
             if key.code == KeyCode::Enter {
                 self.run(Command::Restart(item));
             }
             return;
         }
-        let Some(process) = self.processes.get(&item) else { return };
+        let Some(process) = self.processes.get(&item) else {
+            return;
+        };
         if let Some(bytes) = encode_key(key, process.pty.mode()) {
             process.pty.send_typed(bytes);
         }
@@ -426,8 +495,15 @@ impl App {
             prompt.paste(text);
             return;
         }
-        let Some(process) = self.focused_item().and_then(|item| self.processes.get(&item)) else { return };
-        process.pty.send_typed(encode_paste(text, process.pty.mode()));
+        let Some(process) = self
+            .focused_item()
+            .and_then(|item| self.processes.get(&item))
+        else {
+            return;
+        };
+        process
+            .pty
+            .send_typed(encode_paste(text, process.pty.mode()));
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
@@ -435,45 +511,70 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 // Later targets are drawn on top of earlier ones (a button inside a pane).
-                let target = self.click_targets.iter().rev().find(|target| target.area.contains(position));
+                let target = self
+                    .click_targets
+                    .iter()
+                    .rev()
+                    .find(|target| target.area.contains(position));
                 if let Some(target) = target.copied() {
                     self.notice = None;
                     self.run(target.command);
                 }
-            },
-            MouseEventKind::ScrollUp => self.scroll_pane_at(position, WheelDirection::Up, mouse.modifiers),
-            MouseEventKind::ScrollDown => self.scroll_pane_at(position, WheelDirection::Down, mouse.modifiers),
-            _ => {},
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll_pane_at(position, WheelDirection::Up, mouse.modifiers)
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_pane_at(position, WheelDirection::Down, mouse.modifiers)
+            }
+            _ => {}
         }
     }
 
-    fn scroll_pane_at(&mut self, position: Position, direction: WheelDirection, modifiers: KeyModifiers) {
-        let Some(region) = self.pane_regions.iter().find(|region| region.area.contains(position)) else { return };
-        let Some(process) = self.processes.get(&region.item) else { return };
+    fn scroll_pane_at(
+        &mut self,
+        position: Position,
+        direction: WheelDirection,
+        modifiers: KeyModifiers,
+    ) {
+        let Some(region) = self
+            .pane_regions
+            .iter()
+            .find(|region| region.area.contains(position))
+        else {
+            return;
+        };
+        let Some(process) = self.processes.get(&region.item) else {
+            return;
+        };
         let mode = process.pty.mode();
         match wheel_action(mode) {
             WheelAction::ReportToProgram => {
                 // One report per tick, exactly what the program would get from iTerm2; it scrolls itself.
                 let (column, line) = (position.x - region.area.x, position.y - region.area.y);
-                if let Some(report) = encode_wheel_report(direction, column, line, modifiers, mode) {
+                if let Some(report) = encode_wheel_report(direction, column, line, modifiers, mode)
+                {
                     process.pty.write(report);
                 }
-            },
+            }
             WheelAction::ArrowKeys => {
                 let arrow = match direction {
                     WheelDirection::Up => KeyCode::Up,
                     WheelDirection::Down => KeyCode::Down,
                 };
-                let bytes = encode_key(&KeyEvent::new(arrow, KeyModifiers::NONE), mode).unwrap_or_default();
-                process.pty.write(bytes.repeat(SCROLL_LINES_PER_WHEEL_TICK as usize));
-            },
+                let bytes =
+                    encode_key(&KeyEvent::new(arrow, KeyModifiers::NONE), mode).unwrap_or_default();
+                process
+                    .pty
+                    .write(bytes.repeat(SCROLL_LINES_PER_WHEEL_TICK as usize));
+            }
             WheelAction::ScrollBack => {
                 let lines = match direction {
                     WheelDirection::Up => SCROLL_LINES_PER_WHEEL_TICK,
                     WheelDirection::Down => -SCROLL_LINES_PER_WHEEL_TICK,
                 };
                 process.pty.scroll_view(Scroll::Delta(lines));
-            },
+            }
         }
     }
 
@@ -486,24 +587,24 @@ impl App {
                     self.select_in_overview(item);
                 }
                 self.view = View::Overview;
-            },
+            }
             Command::Open(item) => self.open(item),
             Command::NextWaiting => self.open_next_waiting(),
             Command::DismissAlert(agent) => {
                 if let Some(activity) = self.activities.get(&agent) {
                     self.dismissed_alerts.insert(agent, activity.since);
                 }
-            },
+            }
             Command::ToggleFocus => {
                 if let Some(focus) = self.next_focus() {
                     self.run(Command::Focus(focus));
                 }
-            },
+            }
             Command::Focus(focus) => {
                 if let View::Agent { agent, .. } = self.view {
                     self.focus_in_agent_view(agent, focus);
                 }
-            },
+            }
             Command::NewAgent => self.open_new_agent_prompt(),
             Command::NewTerminal => self.open_new_terminal_prompt(),
             Command::LinkTerminal(agent) => self.open_link_prompt(agent),
@@ -511,12 +612,12 @@ impl App {
                 self.workspace.unlink(terminal);
                 self.unfocus_shell(terminal);
                 self.sync_pane_sizes();
-            },
+            }
             Command::Restart(item) => {
                 if let Err(error) = self.start_process(item) {
                     self.notice = Some(format!("couldn't restart: {error:#}"));
                 }
-            },
+            }
             Command::Close(item) => self.request_close(item),
             Command::Quit => self.request_quit(),
         }
@@ -524,19 +625,30 @@ impl App {
 
     fn open(&mut self, item: ItemId) {
         match self.workspace.kind_of(item) {
-            Some(ItemKind::Agent) => self.view = View::Agent { agent: item, focus: PaneFocus::Main },
-            Some(ItemKind::Terminal) => match self.workspace.terminal(item).and_then(|terminal| terminal.linked_agent) {
+            Some(ItemKind::Agent) => {
+                self.view = View::Agent {
+                    agent: item,
+                    focus: PaneFocus::Main,
+                }
+            }
+            Some(ItemKind::Terminal) => match self
+                .workspace
+                .terminal(item)
+                .and_then(|terminal| terminal.linked_agent)
+            {
                 Some(agent) => self.focus_in_agent_view(agent, PaneFocus::Shell(item)),
                 None => self.view = View::Terminal { terminal: item },
             },
-            None => {},
+            None => {}
         }
     }
 
     /// Shows `agent` with `focus`; a focused shell also becomes the expanded one.
     fn focus_in_agent_view(&mut self, agent: ItemId, focus: PaneFocus) {
         if let PaneFocus::Shell(shell) = focus {
-            let collapsing = self.expanded_shell_of(agent).filter(|expanded| *expanded != shell);
+            let collapsing = self
+                .expanded_shell_of(agent)
+                .filter(|expanded| *expanded != shell);
             // A collapsed shell shows its newest lines, so it leaves its history behind.
             if let Some(process) = collapsing.and_then(|expanded| self.processes.get(&expanded)) {
                 process.pty.scroll_view(Scroll::Bottom);
@@ -548,20 +660,30 @@ impl App {
 
     /// If `terminal` had focus in the agent view, focus goes back to the agent.
     fn unfocus_shell(&mut self, terminal: ItemId) {
-        if let View::Agent { agent, focus: PaneFocus::Shell(focused) } = self.view
+        if let View::Agent {
+            agent,
+            focus: PaneFocus::Shell(focused),
+        } = self.view
             && focused == terminal
         {
-            self.view = View::Agent { agent, focus: PaneFocus::Main };
+            self.view = View::Agent {
+                agent,
+                focus: PaneFocus::Main,
+            };
         }
     }
 
     fn open_next_waiting(&mut self) {
         let viewed = self.viewed_agent();
-        match self.waiting_agents().into_iter().find(|agent| Some(*agent) != viewed) {
+        match self
+            .waiting_agents()
+            .into_iter()
+            .find(|agent| Some(*agent) != viewed)
+        {
             Some(agent) => {
                 self.select_in_overview(agent);
                 self.open(agent);
-            },
+            }
             None => self.notice = Some("no other agent is waiting on you".into()),
         }
     }
@@ -569,17 +691,34 @@ impl App {
     /// Answers the selected agent's permission prompt from the overview by
     /// sending the digit, exactly as if it was typed in its pane.
     fn quick_answer(&mut self, digit: char) {
-        let Some(agent) = self.selected_overview_item().filter(|item| self.workspace.agent(*item).is_some()) else {
+        let Some(agent) = self
+            .selected_overview_item()
+            .filter(|item| self.workspace.agent(*item).is_some())
+        else {
             self.notice = Some("select an agent to answer".into());
             return;
         };
-        let waiting = self.activities.get(&agent).is_some_and(AgentActivity::needs_input);
-        let Some(process) = self.processes.get(&agent).filter(|process| waiting && process.pty.is_running()) else {
-            let name = self.workspace.agent(agent).map(|agent| agent.name.clone()).unwrap_or_default();
+        let waiting = self
+            .activities
+            .get(&agent)
+            .is_some_and(AgentActivity::needs_input);
+        let Some(process) = self
+            .processes
+            .get(&agent)
+            .filter(|process| waiting && process.pty.is_running())
+        else {
+            let name = self
+                .workspace
+                .agent(agent)
+                .map(|agent| agent.name.clone())
+                .unwrap_or_default();
             self.notice = Some(format!("{name} isn't waiting on you"));
             return;
         };
-        if let Some(bytes) = encode_key(&KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE), process.pty.mode()) {
+        if let Some(bytes) = encode_key(
+            &KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE),
+            process.pty.mode(),
+        ) {
             process.pty.write(bytes);
         }
     }
@@ -595,14 +734,22 @@ impl App {
         match self.view {
             View::Agent { agent, .. } => Some(agent),
             View::Terminal { .. } => None,
-            View::Overview => self.selected_overview_item().filter(|item| self.workspace.agent(*item).is_some()),
+            View::Overview => self
+                .selected_overview_item()
+                .filter(|item| self.workspace.agent(*item).is_some()),
         }
     }
 
     fn default_directory(&self) -> String {
         let directory = match self.view {
-            View::Terminal { terminal } => self.workspace.terminal(terminal).map(|terminal| terminal.cwd.clone()),
-            _ => self.current_agent().and_then(|agent| self.workspace.agent(agent)).map(|agent| agent.cwd.clone()),
+            View::Terminal { terminal } => self
+                .workspace
+                .terminal(terminal)
+                .map(|terminal| terminal.cwd.clone()),
+            _ => self
+                .current_agent()
+                .and_then(|agent| self.workspace.agent(agent))
+                .map(|agent| agent.cwd.clone()),
         };
         display_path(directory.as_deref().unwrap_or(&self.launch_dir))
     }
@@ -621,11 +768,20 @@ impl App {
             .workspace
             .agents
             .iter()
-            .map(|agent| LinkChoice { agent: Some(agent.id), label: agent.name.clone() })
+            .map(|agent| LinkChoice {
+                agent: Some(agent.id),
+                label: agent.name.clone(),
+            })
             .collect();
-        link_choices.push(LinkChoice { agent: None, label: "none".into() });
+        link_choices.push(LinkChoice {
+            agent: None,
+            label: "none".into(),
+        });
         let current = self.current_agent();
-        let link_index = link_choices.iter().position(|choice| choice.agent == current).unwrap_or(link_choices.len() - 1);
+        let link_index = link_choices
+            .iter()
+            .position(|choice| choice.agent == current)
+            .unwrap_or(link_choices.len() - 1);
         let form = NewTerminalForm {
             command: TextField::default(),
             directory: TextField::with_text(&self.default_directory()),
@@ -637,14 +793,19 @@ impl App {
     }
 
     fn open_link_prompt(&mut self, agent: ItemId) {
-        let Some(agent_name) = self.workspace.agent(agent).map(|agent| agent.name.clone()) else { return };
+        let Some(agent_name) = self.workspace.agent(agent).map(|agent| agent.name.clone()) else {
+            return;
+        };
         let choices: Vec<(ItemId, String)> = self
             .workspace
             .terminals
             .iter()
             .filter(|terminal| terminal.linked_agent != Some(agent))
             .map(|terminal| {
-                let linked_to = terminal.linked_agent.and_then(|other| self.workspace.agent(other)).map(|other| other.name.as_str());
+                let linked_to = terminal
+                    .linked_agent
+                    .and_then(|other| self.workspace.agent(other))
+                    .map(|other| other.name.as_str());
                 let label = match linked_to {
                     Some(other) => format!("{} (now ↳ {other})", terminal.name),
                     None => terminal.name.clone(),
@@ -656,7 +817,12 @@ impl App {
             self.notice = Some("no other terminals to link: press ⌃⇧B to start one".into());
             return;
         }
-        let form = LinkTerminalForm { agent, agent_name, choices, index: 0 };
+        let form = LinkTerminalForm {
+            agent,
+            agent_name,
+            choices,
+            index: 0,
+        };
         self.prompt = Some(Prompt::new(PromptKind::LinkTerminal(form)));
     }
 
@@ -664,21 +830,29 @@ impl App {
         let still_running = matches!(self.process_status(item), ProcessStatus::Running { .. });
         let confirmation = match self.workspace.kind_of(item) {
             Some(ItemKind::Agent) => {
-                let name = self.workspace.agent(item).map(|agent| agent.name.clone()).unwrap_or_default();
+                let name = self
+                    .workspace
+                    .agent(item)
+                    .map(|agent| agent.name.clone())
+                    .unwrap_or_default();
                 Confirmation {
                     question: format!("close agent {name}? claude will stop"),
                     confirm_label: "close".into(),
                     action: ConfirmAction::CloseAgent(item),
                 }
-            },
+            }
             Some(ItemKind::Terminal) => {
-                let name = self.workspace.terminal(item).map(|terminal| terminal.name.clone()).unwrap_or_default();
+                let name = self
+                    .workspace
+                    .terminal(item)
+                    .map(|terminal| terminal.name.clone())
+                    .unwrap_or_default();
                 Confirmation {
                     question: format!("close terminal {name}? its process will stop"),
                     confirm_label: "close".into(),
                     action: ConfirmAction::CloseTerminal(item),
                 }
-            },
+            }
             None => return,
         };
         if still_running {
@@ -689,7 +863,11 @@ impl App {
     }
 
     fn request_quit(&mut self) {
-        let running = self.processes.values().filter(|process| process.pty.is_running()).count();
+        let running = self
+            .processes
+            .values()
+            .filter(|process| process.pty.is_running())
+            .count();
         if running == 0 {
             self.should_quit = true;
             return;
@@ -706,16 +884,20 @@ impl App {
     // ---- prompt --------------------------------------------------------------
 
     fn handle_prompt_key(&mut self, key: &KeyEvent) {
-        let Some(prompt) = &mut self.prompt else { return };
+        let Some(prompt) = &mut self.prompt else {
+            return;
+        };
         match prompt.handle_key(key) {
-            PromptOutcome::Editing => {},
+            PromptOutcome::Editing => {}
             PromptOutcome::Cancelled => self.prompt = None,
             PromptOutcome::Submitted => self.submit_prompt(),
         }
     }
 
     fn submit_prompt(&mut self) {
-        let Some(prompt) = self.prompt.take() else { return };
+        let Some(prompt) = self.prompt.take() else {
+            return;
+        };
         let result = match &prompt.kind {
             PromptKind::NewAgent(form) => self.create_agent(form),
             PromptKind::NewTerminal(form) => self.create_terminal(form),
@@ -726,15 +908,18 @@ impl App {
                     self.focus_in_agent_view(form.agent, PaneFocus::Shell(*terminal));
                 }
                 Ok(())
-            },
+            }
             PromptKind::Confirm(confirmation) => {
                 self.confirm(confirmation.action);
                 Ok(())
-            },
+            }
         };
         if let Err(error) = result {
             // Keep the prompt open with what was typed, and say what went wrong.
-            self.prompt = Some(Prompt { error: Some(format!("{error:#}")), ..prompt });
+            self.prompt = Some(Prompt {
+                error: Some(format!("{error:#}")),
+                ..prompt
+            });
         }
     }
 
@@ -748,20 +933,30 @@ impl App {
     fn create_agent(&mut self, form: &NewAgentForm) -> Result<()> {
         let cwd = resolve_directory(form.directory.text(), &self.launch_dir)?;
         let typed_name = form.name.text().trim();
-        let name = if typed_name.is_empty() { directory_name(&cwd) } else { typed_name.to_string() };
+        let name = if typed_name.is_empty() {
+            directory_name(&cwd)
+        } else {
+            typed_name.to_string()
+        };
         let agent = self.workspace.add_agent(&name, &cwd);
         if let Err(error) = self.start_process(agent) {
             self.workspace.remove_agent(agent);
             return Err(error);
         }
-        self.view = View::Agent { agent, focus: PaneFocus::Main };
+        self.view = View::Agent {
+            agent,
+            focus: PaneFocus::Main,
+        };
         Ok(())
     }
 
     fn create_terminal(&mut self, form: &NewTerminalForm) -> Result<()> {
         let cwd = resolve_directory(form.directory.text(), &self.launch_dir)?;
-        let command = Some(form.command.text().trim().to_string()).filter(|command| !command.is_empty());
-        let terminal = self.workspace.add_terminal(&cwd, command, form.linked_agent());
+        let command =
+            Some(form.command.text().trim().to_string()).filter(|command| !command.is_empty());
+        let terminal = self
+            .workspace
+            .add_terminal(&cwd, command, form.linked_agent());
         // Linking shrinks the agent's pane.
         self.sync_pane_sizes();
         if let Err(error) = self.start_process(terminal) {
@@ -784,7 +979,7 @@ impl App {
                 if matches!(self.view, View::Agent { agent: shown, .. } if shown == agent) {
                     self.view = View::Overview;
                 }
-            },
+            }
             ConfirmAction::CloseTerminal(terminal) => {
                 self.processes.remove(&terminal);
                 self.workspace.remove_terminal(terminal);
@@ -792,7 +987,7 @@ impl App {
                 if self.view == (View::Terminal { terminal }) {
                     self.view = View::Overview;
                 }
-            },
+            }
             ConfirmAction::Quit => self.should_quit = true,
         }
         let item_count = self.overview_items().len();
@@ -811,7 +1006,14 @@ impl App {
         let pty = PtySession::spawn(session, &spec, size, self.app_events.clone())?;
         self.next_session_id = session;
         // Replacing an old process drops it, which stops it in the background.
-        self.processes.insert(item, Process { pty, started_at: Instant::now(), exited_at: None });
+        self.processes.insert(
+            item,
+            Process {
+                pty,
+                started_at: Instant::now(),
+                exited_at: None,
+            },
+        );
         if self.workspace.agent(item).is_some() {
             self.activities.insert(item, AgentActivity::starting());
         }
@@ -820,14 +1022,25 @@ impl App {
 
     fn spawn_spec_for(&self, item: ItemId, session: SessionId) -> Result<SpawnSpec> {
         if let Some(agent) = self.workspace.agent(item) {
-            let args = vec!["--name".into(), agent.name.clone(), "--settings".into(), self.claude_launch.settings_json.clone()];
+            let args = vec![
+                "--name".into(),
+                agent.name.clone(),
+                "--settings".into(),
+                self.claude_launch.settings_json.clone(),
+            ];
             let hook_env = HashMap::from([
-                (SOCKET_VAR.to_string(), self.claude_launch.socket_path.display().to_string()),
+                (
+                    SOCKET_VAR.to_string(),
+                    self.claude_launch.socket_path.display().to_string(),
+                ),
                 (SESSION_VAR.to_string(), session.to_string()),
             ]);
             return Ok(claude_spec(&agent.cwd, args, hook_env));
         }
-        let terminal = self.workspace.terminal(item).ok_or_else(|| anyhow::anyhow!("item {item} no longer exists"))?;
+        let terminal = self
+            .workspace
+            .terminal(item)
+            .ok_or_else(|| anyhow::anyhow!("item {item} no longer exists"))?;
         shell_spec(&terminal.cwd, terminal.command.as_deref())
     }
 
@@ -835,23 +1048,39 @@ impl App {
     /// so switching views never makes a program reflow.
     fn pane_size_for(&self, item: ItemId) -> PaneSize {
         let body = screen_areas(self.screen).body;
-        let linked_agent = self.workspace.terminal(item).and_then(|terminal| terminal.linked_agent);
+        let linked_agent = self
+            .workspace
+            .terminal(item)
+            .and_then(|terminal| terminal.linked_agent);
         let size_of = |pane: Rect| (pane.width, pane.height);
         let (columns, lines) = match (self.workspace.kind_of(item), linked_agent) {
-            (Some(ItemKind::Agent), _) => size_of(pane_areas(body, !self.workspace.linked_terminals(item).is_empty()).main),
+            (Some(ItemKind::Agent), _) => {
+                size_of(pane_areas(body, !self.workspace.linked_terminals(item).is_empty()).main)
+            }
             // Every shell of an agent is sized as the expanded one, so focus changes never resize.
             (Some(ItemKind::Terminal), Some(agent)) => {
                 let shells = self.workspace.linked_terminals(agent).len();
-                pane_areas(body, true).side.map_or(size_of(body), |side| shell_pane_size(side.column, shells))
-            },
+                pane_areas(body, true)
+                    .side
+                    .map_or(size_of(body), |side| shell_pane_size(side.column, shells))
+            }
             _ => size_of(pane_areas(body, false).main),
         };
         let (cell_width, cell_height) = self.cell_pixels;
-        PaneSize { columns: columns.max(1), lines: lines.max(1), cell_width, cell_height }
+        PaneSize {
+            columns: columns.max(1),
+            lines: lines.max(1),
+            cell_width,
+            cell_height,
+        }
     }
 
     fn sync_pane_sizes(&mut self) {
-        let sizes: Vec<(ItemId, PaneSize)> = self.processes.keys().map(|item| (*item, self.pane_size_for(*item))).collect();
+        let sizes: Vec<(ItemId, PaneSize)> = self
+            .processes
+            .keys()
+            .map(|item| (*item, self.pane_size_for(*item)))
+            .collect();
         for (item, size) in sizes {
             if let Some(process) = self.processes.get_mut(&item) {
                 process.pty.resize(size);
@@ -864,8 +1093,13 @@ impl App {
 /// The two are only distinguishable when the host terminal speaks the kitty
 /// keyboard protocol.
 fn ctrl_letter(key: &KeyEvent, with_shift: bool) -> Option<char> {
-    let modifiers = key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::SUPER);
-    let wanted = if with_shift { KeyModifiers::CONTROL | KeyModifiers::SHIFT } else { KeyModifiers::CONTROL };
+    let modifiers = key.modifiers
+        & (KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::SUPER);
+    let wanted = if with_shift {
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT
+    } else {
+        KeyModifiers::CONTROL
+    };
     if modifiers != wanted {
         return None;
     }
@@ -899,7 +1133,10 @@ fn wheel_action(mode: TermMode) -> WheelAction {
 }
 
 fn directory_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| "agent".to_string(), |name| name.to_string_lossy().into_owned())
+    path.file_name().map_or_else(
+        || "agent".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn host_cell_pixels() -> Option<(u16, u16)> {
@@ -917,45 +1154,109 @@ mod tests {
     #[test]
     fn only_ctrl_shift_letters_are_app_shortcuts() {
         let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert_eq!(ctrl_letter(&KeyEvent::new(KeyCode::Char('G'), ctrl_shift), true), Some('g'));
-        assert_eq!(ctrl_letter(&KeyEvent::new(KeyCode::Char('w'), ctrl_shift), true), Some('w'));
-        assert_eq!(ctrl_letter(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL), true), None);
-        assert_eq!(ctrl_letter(&KeyEvent::new(KeyCode::Char('w'), ctrl_shift | KeyModifiers::ALT), true), None);
-        assert_eq!(ctrl_letter(&KeyEvent::new(KeyCode::Enter, ctrl_shift), true), None);
+        assert_eq!(
+            ctrl_letter(&KeyEvent::new(KeyCode::Char('G'), ctrl_shift), true),
+            Some('g')
+        );
+        assert_eq!(
+            ctrl_letter(&KeyEvent::new(KeyCode::Char('w'), ctrl_shift), true),
+            Some('w')
+        );
+        assert_eq!(
+            ctrl_letter(
+                &KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            ctrl_letter(
+                &KeyEvent::new(KeyCode::Char('w'), ctrl_shift | KeyModifiers::ALT),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            ctrl_letter(&KeyEvent::new(KeyCode::Enter, ctrl_shift), true),
+            None
+        );
     }
 
     fn app_without_processes() -> App {
         let (app_events, _events) = std::sync::mpsc::channel();
         let host = HostTerminalInfo {
-            foreground: alacritty_terminal::vte::ansi::Rgb { r: 255, g: 255, b: 255 },
+            foreground: alacritty_terminal::vte::ansi::Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
             background: alacritty_terminal::vte::ansi::Rgb { r: 0, g: 0, b: 0 },
             supports_kitty_keyboard: true,
         };
-        let claude_launch = ClaudeLaunch { settings_json: "{}".into(), socket_path: PathBuf::from("/tmp/unused.sock") };
-        App::new(host, app_events, claude_launch, Rect::new(0, 0, 160, 48), Path::new("/tmp"))
+        let claude_launch = ClaudeLaunch {
+            settings_json: "{}".into(),
+            socket_path: PathBuf::from("/tmp/unused.sock"),
+        };
+        App::new(
+            host,
+            app_events,
+            claude_launch,
+            Rect::new(0, 0, 160, 48),
+            Path::new("/tmp"),
+        )
     }
 
     #[test]
     fn plain_ctrl_g_opens_the_overview_but_other_ctrl_keys_reach_programs() {
         let app = app_without_processes();
         let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
-        let ctrl_shift = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
-        assert_eq!(app.shortcut_command(&ctrl('g')), Some(Command::ShowOverview));
-        assert_eq!(app.shortcut_command(&ctrl_shift('g')), Some(Command::ShowOverview));
+        let ctrl_shift = |c| {
+            KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )
+        };
+        assert_eq!(
+            app.shortcut_command(&ctrl('g')),
+            Some(Command::ShowOverview)
+        );
+        assert_eq!(
+            app.shortcut_command(&ctrl_shift('g')),
+            Some(Command::ShowOverview)
+        );
         for passed_through in ['w', 't', 'n', 'b', 'c', 'r'] {
-            assert_eq!(app.shortcut_command(&ctrl(passed_through)), None, "Ctrl+{passed_through} must reach the program");
+            assert_eq!(
+                app.shortcut_command(&ctrl(passed_through)),
+                None,
+                "Ctrl+{passed_through} must reach the program"
+            );
         }
-        assert_eq!(app.shortcut_command(&ctrl_shift('t')), Some(Command::ToggleFocus));
+        assert_eq!(
+            app.shortcut_command(&ctrl_shift('t')),
+            Some(Command::ToggleFocus)
+        );
     }
 
     #[test]
     fn the_wheel_goes_to_programs_that_asked_for_the_mouse_first() {
         // claude's fullscreen view: the alternate screen, alternate scroll (on by default) and the mouse.
-        let claude_fullscreen = TermMode::default() | TermMode::ALT_SCREEN | TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE;
-        assert_eq!(wheel_action(claude_fullscreen), WheelAction::ReportToProgram);
-        assert_eq!(wheel_action(TermMode::default() | TermMode::MOUSE_REPORT_CLICK), WheelAction::ReportToProgram);
+        let claude_fullscreen = TermMode::default()
+            | TermMode::ALT_SCREEN
+            | TermMode::MOUSE_MOTION
+            | TermMode::SGR_MOUSE;
+        assert_eq!(
+            wheel_action(claude_fullscreen),
+            WheelAction::ReportToProgram
+        );
+        assert_eq!(
+            wheel_action(TermMode::default() | TermMode::MOUSE_REPORT_CLICK),
+            WheelAction::ReportToProgram
+        );
         // less and man: the alternate screen without the mouse.
-        assert_eq!(wheel_action(TermMode::default() | TermMode::ALT_SCREEN), WheelAction::ArrowKeys);
+        assert_eq!(
+            wheel_action(TermMode::default() | TermMode::ALT_SCREEN),
+            WheelAction::ArrowKeys
+        );
         // A shell on the normal screen.
         assert_eq!(wheel_action(TermMode::default()), WheelAction::ScrollBack);
     }

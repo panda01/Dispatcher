@@ -26,11 +26,27 @@ pub fn agent_badge(app: &App, agent: ItemId) -> AgentBadge {
             Some(code) => format!("EXITED {code}"),
             None => "STOPPED".to_string(),
         };
-        let style = if code == Some(0) { theme::muted() } else { theme::error() };
-        return AgentBadge { glyph: "✕", label, elapsed: None, style, needs_input: false };
+        let style = if code == Some(0) {
+            theme::muted()
+        } else {
+            theme::error()
+        };
+        return AgentBadge {
+            glyph: "✕",
+            label,
+            elapsed: None,
+            style,
+            needs_input: false,
+        };
     }
     let Some(activity) = app.activities.get(&agent) else {
-        return AgentBadge { glyph: "○", label: "NOT RUNNING".into(), elapsed: None, style: theme::muted(), needs_input: false };
+        return AgentBadge {
+            glyph: "○",
+            label: "NOT RUNNING".into(),
+            elapsed: None,
+            style: theme::muted(),
+            needs_input: false,
+        };
     };
     let (glyph, label, style) = match activity.status {
         AgentStatus::Starting => ("○", "STARTING", theme::muted()),

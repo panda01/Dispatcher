@@ -12,8 +12,16 @@ use alacritty_terminal::vte::ansi::Rgb;
 use crate::logging::log;
 
 const QUERY_TIMEOUT: Duration = Duration::from_millis(200);
-const DEFAULT_FOREGROUND: Rgb = Rgb { r: 0xd0, g: 0xd0, b: 0xd0 };
-const DEFAULT_BACKGROUND: Rgb = Rgb { r: 0x00, g: 0x00, b: 0x00 };
+const DEFAULT_FOREGROUND: Rgb = Rgb {
+    r: 0xd0,
+    g: 0xd0,
+    b: 0xd0,
+};
+const DEFAULT_BACKGROUND: Rgb = Rgb {
+    r: 0x00,
+    g: 0x00,
+    b: 0x00,
+};
 
 /// alacritty's index for the default background color (OSC 11).
 const BACKGROUND_INDEX: usize = 257;
@@ -83,14 +91,19 @@ fn read_reply_until_device_attributes(timeout: Duration) -> Vec<u8> {
         if remaining.is_zero() {
             break;
         }
-        let mut poll_fd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+        let mut poll_fd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // SAFETY: poll_fd is a valid, initialized pollfd and we pass a count of 1.
         let ready = unsafe { libc::poll(&mut poll_fd, 1, remaining.as_millis() as libc::c_int) };
         if ready <= 0 {
             break;
         }
         // SAFETY: chunk is a valid writable buffer of chunk.len() bytes.
-        let read = unsafe { libc::read(libc::STDIN_FILENO, chunk.as_mut_ptr().cast(), chunk.len()) };
+        let read =
+            unsafe { libc::read(libc::STDIN_FILENO, chunk.as_mut_ptr().cast(), chunk.len()) };
         if read <= 0 {
             break;
         }
@@ -136,7 +149,11 @@ fn parse_osc_color(text: &str, prefix: &str) -> Option<Rgb> {
     let rest = text[start..].strip_prefix("rgb:")?;
     let end = rest.find(['\x07', '\x1b']).unwrap_or(rest.len());
     let mut channels = rest[..end].split('/').map(parse_hex_channel);
-    Some(Rgb { r: channels.next()??, g: channels.next()??, b: channels.next()?? })
+    Some(Rgb {
+        r: channels.next()??,
+        g: channels.next()??,
+        b: channels.next()??,
+    })
 }
 
 fn parse_hex_channel(hex: &str) -> Option<u8> {
@@ -151,25 +168,45 @@ fn parse_hex_channel(hex: &str) -> Option<u8> {
 /// The standard xterm 256-color palette.
 fn xterm_palette_color(index: u8) -> Rgb {
     const BASE16: [(u8, u8, u8); 16] = [
-        (0x00, 0x00, 0x00), (0xcd, 0x00, 0x00), (0x00, 0xcd, 0x00), (0xcd, 0xcd, 0x00),
-        (0x00, 0x00, 0xee), (0xcd, 0x00, 0xcd), (0x00, 0xcd, 0xcd), (0xe5, 0xe5, 0xe5),
-        (0x7f, 0x7f, 0x7f), (0xff, 0x00, 0x00), (0x00, 0xff, 0x00), (0xff, 0xff, 0x00),
-        (0x5c, 0x5c, 0xff), (0xff, 0x00, 0xff), (0x00, 0xff, 0xff), (0xff, 0xff, 0xff),
+        (0x00, 0x00, 0x00),
+        (0xcd, 0x00, 0x00),
+        (0x00, 0xcd, 0x00),
+        (0xcd, 0xcd, 0x00),
+        (0x00, 0x00, 0xee),
+        (0xcd, 0x00, 0xcd),
+        (0x00, 0xcd, 0xcd),
+        (0xe5, 0xe5, 0xe5),
+        (0x7f, 0x7f, 0x7f),
+        (0xff, 0x00, 0x00),
+        (0x00, 0xff, 0x00),
+        (0xff, 0xff, 0x00),
+        (0x5c, 0x5c, 0xff),
+        (0xff, 0x00, 0xff),
+        (0x00, 0xff, 0xff),
+        (0xff, 0xff, 0xff),
     ];
     match index {
         0..=15 => {
             let (r, g, b) = BASE16[index as usize];
             Rgb { r, g, b }
-        },
+        }
         16..=231 => {
             let cube = index - 16;
             let level = |step: u8| if step == 0 { 0 } else { 55 + step * 40 };
-            Rgb { r: level(cube / 36), g: level((cube / 6) % 6), b: level(cube % 6) }
-        },
+            Rgb {
+                r: level(cube / 36),
+                g: level((cube / 6) % 6),
+                b: level(cube % 6),
+            }
+        }
         232..=255 => {
             let gray = 8 + (index - 232) * 10;
-            Rgb { r: gray, g: gray, b: gray }
-        },
+            Rgb {
+                r: gray,
+                g: gray,
+                b: gray,
+            }
+        }
     }
 }
 
@@ -179,9 +216,17 @@ mod tests {
 
     #[test]
     fn parses_iterm2_style_reply() {
-        let reply = b"\x1b]10;rgb:c7c7/c7c7/c7c7\x1b\\\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?0u\x1b[?62;4c";
+        let reply =
+            b"\x1b]10;rgb:c7c7/c7c7/c7c7\x1b\\\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?0u\x1b[?62;4c";
         let info = parse_host_reply(reply);
-        assert_eq!(info.foreground, Rgb { r: 0xc7, g: 0xc7, b: 0xc7 });
+        assert_eq!(
+            info.foreground,
+            Rgb {
+                r: 0xc7,
+                g: 0xc7,
+                b: 0xc7
+            }
+        );
         assert_eq!(info.background, Rgb { r: 0, g: 0, b: 0 });
         assert!(info.supports_kitty_keyboard);
         assert!(contains_device_attributes_reply(reply));
@@ -198,12 +243,26 @@ mod tests {
 
     #[test]
     fn two_digit_channels_are_accepted() {
-        assert_eq!(parse_osc_color("]11;rgb:0e/10/13\x07", "]11;"), Some(Rgb { r: 0x0e, g: 0x10, b: 0x13 }));
+        assert_eq!(
+            parse_osc_color("]11;rgb:0e/10/13\x07", "]11;"),
+            Some(Rgb {
+                r: 0x0e,
+                g: 0x10,
+                b: 0x13
+            })
+        );
     }
 
     #[test]
     fn palette_matches_xterm() {
         assert_eq!(xterm_palette_color(196), Rgb { r: 255, g: 0, b: 0 });
-        assert_eq!(xterm_palette_color(244), Rgb { r: 128, g: 128, b: 128 });
+        assert_eq!(
+            xterm_palette_color(244),
+            Rgb {
+                r: 128,
+                g: 128,
+                b: 128
+            }
+        );
     }
 }

@@ -19,11 +19,19 @@ pub fn resolve_directory(input: &str, base: &Path) -> Result<PathBuf> {
         bail!("a directory is required");
     }
     let expanded = match input.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => home_dir()?.join(rest.trim_start_matches('/')),
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            home_dir()?.join(rest.trim_start_matches('/'))
+        }
         _ => PathBuf::from(input),
     };
-    let absolute = if expanded.is_absolute() { expanded } else { base.join(expanded) };
-    let directory = absolute.canonicalize().map_err(|_| anyhow::anyhow!("no such directory: {input}"))?;
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        base.join(expanded)
+    };
+    let directory = absolute
+        .canonicalize()
+        .map_err(|_| anyhow::anyhow!("no such directory: {input}"))?;
     if !directory.is_dir() {
         bail!("not a directory: {input}");
     }
@@ -32,7 +40,10 @@ pub fn resolve_directory(input: &str, base: &Path) -> Result<PathBuf> {
 
 /// A path as people write it: the home directory shown as `~`.
 pub fn display_path(path: &Path) -> String {
-    match home_dir().ok().and_then(|home| path.strip_prefix(&home).ok().map(Path::to_path_buf)) {
+    match home_dir()
+        .ok()
+        .and_then(|home| path.strip_prefix(&home).ok().map(Path::to_path_buf))
+    {
         Some(relative) if relative.as_os_str().is_empty() => "~".to_string(),
         Some(relative) => format!("~/{}", relative.display()),
         None => path.display().to_string(),
@@ -47,8 +58,14 @@ mod tests {
     fn resolves_home_relative_and_absolute_directories() {
         let home = home_dir().unwrap().canonicalize().unwrap();
         assert_eq!(resolve_directory("~", Path::new("/")).unwrap(), home);
-        assert_eq!(resolve_directory("/tmp", Path::new("/")).unwrap(), Path::new("/tmp").canonicalize().unwrap());
-        assert_eq!(resolve_directory("tmp", Path::new("/")).unwrap(), Path::new("/tmp").canonicalize().unwrap());
+        assert_eq!(
+            resolve_directory("/tmp", Path::new("/")).unwrap(),
+            Path::new("/tmp").canonicalize().unwrap()
+        );
+        assert_eq!(
+            resolve_directory("tmp", Path::new("/")).unwrap(),
+            Path::new("/tmp").canonicalize().unwrap()
+        );
     }
 
     #[test]

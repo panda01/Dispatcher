@@ -29,7 +29,15 @@ pub fn init() -> Result<PathBuf> {
 
 pub fn log(message: impl AsRef<str>) {
     let Some(file) = LOG_FILE.get() else { return };
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let mut file = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = writeln!(file, "{}.{:03} {}", now.as_secs(), now.subsec_millis(), message.as_ref());
+    let _ = writeln!(
+        file,
+        "{}.{:03} {}",
+        now.as_secs(),
+        now.subsec_millis(),
+        message.as_ref()
+    );
 }
