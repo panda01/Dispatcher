@@ -12,7 +12,7 @@ pub enum AgentStatus {
     /// At the prompt with nothing asked yet.
     Idle,
     Working,
-    /// A permission prompt, or claude asked the user something.
+    /// A permission prompt or a question dialog: claude is blocked until the user answers.
     NeedsInput,
     Done,
     /// The turn ended with an API error.
@@ -49,6 +49,9 @@ pub struct AgentActivity {
     pub since: Instant,
     /// What the agent is waiting on, e.g. "Allow this edit to src/routes.ts?".
     pub attention: Option<String>,
+    /// The question claude ended its last reply with ("Should I add the entry now?").
+    /// Shown as a follow-up tag. Claude isn't blocked, so it never counts as waiting.
+    pub follow_up: Option<String>,
 }
 
 impl AgentActivity {
@@ -57,6 +60,7 @@ impl AgentActivity {
             status: AgentStatus::Starting,
             since: Instant::now(),
             attention: None,
+            follow_up: None,
         }
     }
 
@@ -71,6 +75,10 @@ impl AgentActivity {
         }
         self.status = status;
         self.attention = attention;
+        self.follow_up = match event {
+            HookEvent::Stop { last_message } => final_question(last_message),
+            _ => None,
+        };
     }
 
     pub fn needs_input(&self) -> bool {
@@ -105,10 +113,8 @@ fn transition(event: &HookEvent) -> Option<(AgentStatus, Option<String>)> {
         HookEvent::Notification { kind, message } if kind == "elicitation_dialog" => {
             Some((AgentStatus::NeedsInput, Some(message.clone())))
         }
-        HookEvent::Stop { last_message } => match final_question(last_message) {
-            Some(question) => Some((AgentStatus::NeedsInput, Some(question))),
-            None => Some((AgentStatus::Done, None)),
-        },
+        // A question at the end of a reply is a follow-up (see `AgentActivity::follow_up`), not a block.
+        HookEvent::Stop { .. } => Some((AgentStatus::Done, None)),
         HookEvent::StopFailure { error } => Some((AgentStatus::Failed, Some(error.clone()))),
         // permission_prompt repeats PermissionRequest ~6s later; idle_prompt is a 60s reminder.
         HookEvent::Notification { .. } | HookEvent::SessionEnd | HookEvent::Other(_) => None,
@@ -254,15 +260,40 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_ending_in_a_question_needs_input() {
+    fn a_reply_ending_in_a_question_is_done_with_a_follow_up() {
         let activity = activity_after(&[
             r#"{"hook_event_name":"Stop","last_assistant_message":"Both jest and vitest are configured.\n\n**Which test runner should I use?**\n"}"#,
         ]);
-        assert_eq!(activity.status, AgentStatus::NeedsInput);
+        assert_eq!(activity.status, AgentStatus::Done);
+        assert!(
+            !activity.needs_input(),
+            "claude isn't blocked on a follow-up"
+        );
+        assert_eq!(activity.attention, None);
         assert_eq!(
-            activity.attention.as_deref(),
+            activity.follow_up.as_deref(),
             Some("Which test runner should I use?")
         );
+    }
+
+    #[test]
+    fn a_follow_up_lasts_until_the_next_prompt() {
+        let mut activity = activity_after(&[
+            r#"{"hook_event_name":"Stop","last_assistant_message":"Should I add the entry now?"}"#,
+            r#"{"hook_event_name":"Notification","notification_type":"idle_prompt","message":"Claude is waiting"}"#,
+        ]);
+        assert_eq!(
+            activity.follow_up.as_deref(),
+            Some("Should I add the entry now?")
+        );
+        activity.apply(&HookEvent::UserPromptSubmit);
+        assert_eq!(activity.status, AgentStatus::Working);
+        assert_eq!(activity.follow_up, None);
+        activity.apply(&HookEvent::Stop {
+            last_message: "Entry added.".into(),
+        });
+        assert_eq!(activity.status, AgentStatus::Done);
+        assert_eq!(activity.follow_up, None);
     }
 
     #[test]
@@ -314,13 +345,14 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_title_does_not_hide_a_question_or_a_finished_turn() {
+    fn an_idle_title_does_not_hide_a_follow_up_or_a_finished_turn() {
         let mut activity = AgentActivity::starting();
         activity.apply(&HookEvent::Stop {
             last_message: "Should I continue?".into(),
         });
         activity.apply_title("✳ gamma");
-        assert_eq!(activity.status, AgentStatus::NeedsInput);
+        assert_eq!(activity.status, AgentStatus::Done);
+        assert_eq!(activity.follow_up.as_deref(), Some("Should I continue?"));
         activity.apply(&HookEvent::Stop {
             last_message: "Done.".into(),
         });

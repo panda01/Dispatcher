@@ -98,7 +98,13 @@ fn cell_symbol(cell: &GridCell) -> String {
         return " ".to_string();
     }
     let mut symbol = String::new();
-    symbol.push(if cell.c == '\0' { ' ' } else { cell.c });
+    // alacritty keeps a literal tab in the cell where a tab started (so copied
+    // text keeps it). Sent to the host as-is, a tab moves the cursor without erasing.
+    symbol.push(if matches!(cell.c, '\0' | '\t') {
+        ' '
+    } else {
+        cell.c
+    });
     if let Some(zero_width) = cell.zerowidth() {
         symbol.extend(zero_width);
     }
@@ -221,6 +227,20 @@ mod tests {
             rows(&buf, area),
             vec!["$ ls /nope", "ls: /nope: No such file", "", ""]
         );
+    }
+
+    #[test]
+    fn tabs_are_drawn_as_spaces_not_sent_to_the_host() {
+        let term = terminal_with_output("old text\r\n\tX");
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        render_terminal(&term, area, &mut buf);
+        assert!(
+            buf.content()
+                .iter()
+                .all(|cell| !cell.symbol().contains('\t'))
+        );
+        assert_eq!(rows(&buf, area), vec!["old text", "        X"]);
     }
 
     #[test]

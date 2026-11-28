@@ -4,6 +4,74 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-11-28 16:19 EST: Tabs no longer leave old text behind in panes
+
+**Report.** Old text stayed behind in a shell pane once its output filled the screen, as in a screenshot of the forge-gym-management side shell running `git status`. Rows came out as `iew.ts  modified:`, and fragments such as ` halah` and `ng.ts` floated on rows that should have been blank.
+
+**Cause:**
+- git starts each file row of `git status` with a TAB.
+- alacritty_terminal keeps a literal `'\t'` in the cell where a tab started, so copied text keeps its tabs (`put_tab`).
+- `cell_symbol` passed it on to ratatui, and ratatui's crossterm backend printed it.
+- The backend prints a run of changed cells without moving the cursor, because it assumes each cell advances one column. The host terminal instead jumped to its next tab stop without erasing anything, so the rest of the row landed in the wrong columns and old text stayed visible.
+- From then on, ratatui's idea of the screen no longer matched the host's. A blank row drawn over that spot sent nothing ("blank over blank"), so the old text kept floating. ` halah` was the old prompt `khalah@Mac…` with only column 0 ever redrawn.
+- It only shows once a pane is full and scrolling, when rows are drawn over old text. It is not tied to the number of terminals: a single standalone terminal reproduces it.
+
+**Reproduced first, on the unchanged code** (test tmux `-L dtest`, 160×48, one standalone shell):
+- Alternating `rowN-abcdefghijklmnop` rows with `\tTABBED N` rows drew cleanly, because they landed on blank rows.
+- Then 30 `\tTAB N` rows over them gave `row66-ab       TAB 1`: the old text stayed, and the new text was pushed from column 8 to column 15.
+- Then 9 empty lines gave ` ow77-ab       TAB 23` on rows that should have been blank. That's the same pattern as the screenshot.
+
+**Change:** `src/terminal_view.rs` `cell_symbol` now draws `'\t'` cells as a space, as it already did for `'\0'`, and as alacritty's own renderer does. The emulator's grid was already right; only the hand-off to ratatui was wrong.
+
+**Verified end to end** (same rig, rebuilt release binary):
+- The same three steps: every `TAB N` row read `        TAB N` at column 8, the blank rows were empty, and no tab characters were left on screen.
+- `git status` twice in a shell linked to an agent (side column), over 60 lines of filler text: every row was clean.
+
+**Then a unit test:** `tabs_are_drawn_as_spaces_not_sent_to_the_host`.
+
+64 tests pass; fmt, clippy `-D warnings`, the release build and `cargo audit` are clean.
+
+**Seen, not changed:** the release build warns that `rust-objcopy` can't load `libLLVM.dylib` when the toolchain's `bin` is put on PATH directly. That's a local toolchain setup issue, and it only means the binary keeps its debug info.
+
+---
+
+## 2026-11-27 21:48 EST: A question at the end of a reply is a follow-up, not "needs input"
+
+**Report.** "The instance I have up is saying that it needs input, but when I go back I don't see anything for me to do."
+
+**Diagnosis (read-only):**
+- The `new_plex` agent's last reply (from its transcript) ended with "Do you want either follow-up: … or rename the Users toggle …?".
+- `final_question` turned any reply whose last line ends in "?" into ▲ NEEDS INPUT. Nothing was blocking claude, so the agent showed no dialog.
+- It fired on almost every turn, because the user's global instructions tell claude to end with "Should I …?" whenever it suggests more work.
+
+**Change (the user's choice: a follow-up tag):**
+- `src/agent_status.rs`:
+  - a reply ending in "?" is now `Done`, and the question goes into the new `AgentActivity::follow_up`;
+  - any other status change clears it, the next prompt included; the idle-prompt reminder doesn't;
+  - `NeedsInput` now means only that claude is blocked (a permission prompt or a question dialog).
+- Because `needs_input()` stays false for a follow-up, none of these count it: the "▲ N waiting" badge, the alert banner, ⌃⇧N or tab, and the 1-3 quick answers.
+- What it looks like:
+  - the agent header reads `✓ DONE · 2m   ? follow-up`;
+  - the tab and the overview row start with `?` instead of `✓` (`AgentBadge::marker`, for the places with room for one glyph);
+  - the overview row ends with `? follow-up · <the question>`.
+- New color, `theme::FOLLOW_UP`, a bold lavender (`#c39bff`), so it reads as neither working (blue) nor blocked (amber). It isn't in the design canvas.
+
+**Verified end to end first** (test tmux `-L dtest`, a real claude agent):
+- A reply of exactly "Should I add the entry now?" showed `? dispatcher` in the tab, `✓ DONE · 0s   ? follow-up` in the header, and the question in the overview row in lavender. The tab bar had no waiting badge.
+- Quick answer `1` said "dispatcher isn't waiting on you". Tab said "no other agent is waiting on you".
+- In a standalone terminal view, with the agent on a follow-up, there was no alert banner: the key hints showed as usual.
+- The next prompt ("Done.") cleared the tag, and the tab went back to `✓`.
+
+**Then unit tests:**
+- rewrote two tests that described the old behavior: `a_reply_ending_in_a_question_is_done_with_a_follow_up` and `an_idle_title_does_not_hide_a_follow_up_or_a_finished_turn`;
+- added `a_follow_up_lasts_until_the_next_prompt` and `a_follow_up_shows_a_question_mark_where_only_one_glyph_fits`.
+
+63 tests pass; fmt, clippy `-D warnings`, the release build and `cargo audit` are clean.
+
+**Seen while diagnosing, not changed (waiting on the user):** pressing Esc on a permission prompt probably leaves the agent stuck on ▲ NEEDS INPUT. `apply_title` only clears a `Working` agent, and an interrupt probably fires no hook.
+
+---
+
 ## 2026-11-27 21:37 EST: cargo audit in CI
 
 **Why.** The user asked for `cargo audit`, which checks every crate in `Cargo.lock` against the RustSec advisory database.

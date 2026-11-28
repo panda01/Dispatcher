@@ -17,6 +17,9 @@ pub const ERROR: Color = Color::Rgb(0xff, 0x8a, 0x7a);
 /// "Needs input": the design's alert color, with dark text when used as a background.
 pub const ALERT: Color = Color::Rgb(0xf2, 0xb8, 0x4b);
 pub const ON_ALERT: Color = Color::Rgb(0x0e, 0x10, 0x13);
+/// A finished agent whose reply ended with a question. Lavender, so it reads as
+/// neither working (blue) nor blocked (amber). Not in the design canvas.
+pub const FOLLOW_UP: Color = Color::Rgb(0xc3, 0x9b, 0xff);
 
 pub fn text() -> Style {
     Style::new().fg(TEXT)
@@ -56,4 +59,9 @@ pub fn on_alert() -> Style {
         .fg(ON_ALERT)
         .bg(ALERT)
         .add_modifier(Modifier::BOLD)
+}
+
+/// The "? follow-up" tag and the question it refers to.
+pub fn follow_up() -> Style {
+    Style::new().fg(FOLLOW_UP).add_modifier(Modifier::BOLD)
 }

@@ -17,6 +17,22 @@ pub struct AgentBadge {
     pub elapsed: Option<String>,
     pub style: Style,
     pub needs_input: bool,
+    /// The question a finished reply ended with: shown as a "? follow-up" tag.
+    pub follow_up: Option<String>,
+}
+
+/// Shown next to "✓ DONE" when claude's reply ended with a question.
+pub const FOLLOW_UP_TAG: &str = "? follow-up";
+
+impl AgentBadge {
+    /// The one glyph shown where there's room for only one (tabs, overview rows):
+    /// a follow-up's "?" wins over "✓".
+    pub fn marker(&self) -> (&'static str, Style) {
+        match self.follow_up {
+            Some(_) => ("?", theme::follow_up()),
+            None => (self.glyph, self.style),
+        }
+    }
 }
 
 pub fn agent_badge(app: &App, agent: ItemId) -> AgentBadge {
@@ -37,6 +53,7 @@ pub fn agent_badge(app: &App, agent: ItemId) -> AgentBadge {
             elapsed: None,
             style,
             needs_input: false,
+            follow_up: None,
         };
     }
     let Some(activity) = app.activities.get(&agent) else {
@@ -46,6 +63,7 @@ pub fn agent_badge(app: &App, agent: ItemId) -> AgentBadge {
             elapsed: None,
             style: theme::muted(),
             needs_input: false,
+            follow_up: None,
         };
     };
     let (glyph, label, style) = match activity.status {
@@ -62,5 +80,31 @@ pub fn agent_badge(app: &App, agent: ItemId) -> AgentBadge {
         elapsed: Some(compact_duration(activity.since.elapsed())),
         style,
         needs_input: activity.needs_input(),
+        follow_up: activity.follow_up.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn done_badge(follow_up: Option<&str>) -> AgentBadge {
+        AgentBadge {
+            glyph: "✓",
+            label: "DONE".into(),
+            elapsed: None,
+            style: theme::muted(),
+            needs_input: false,
+            follow_up: follow_up.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_follow_up_shows_a_question_mark_where_only_one_glyph_fits() {
+        assert_eq!(
+            done_badge(Some("Should I continue?")).marker(),
+            ("?", theme::follow_up())
+        );
+        assert_eq!(done_badge(None).marker(), ("✓", theme::muted()));
     }
 }

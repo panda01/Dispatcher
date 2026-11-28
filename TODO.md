@@ -40,6 +40,7 @@ What's done and what's left. Details and reasons for each change are in `AI_JOUR
   - less and man still get arrow keys;
   - typing or pasting returns to live output.
 - [x] **Standard rustfmt formatting and CI** (2026-11-27): `.github/workflows/ci.yml` runs format → clippy → build → tests on macOS for pushes to `master` and for pull requests, plus a separate `cargo audit` job for security advisories.
+- [x] **Follow-up tag** (2026-11-27): a reply ending with a question shows `✓ DONE   ? follow-up` (and `?` in the tab and the overview). It doesn't count as waiting, so the badge, the alert banner and ⌃⇧N are only for agents that are actually blocked.
 - [x] **Overview selection** is clearly visible on your iTerm2 theme.
 - [x] **New-agent name placeholder** shows the real name it will get.
 - [x] **Your `~/.zshrc`** skips the tmux picker inside dispatcher.
@@ -121,7 +122,8 @@ If rich web panes inside dispatcher become important, that's the case for the de
 
 ## Known limits (not scheduled)
 - Selecting text with the mouse needs Option-drag, because dispatcher captures the mouse.
-- "Needs input" after a reply is a heuristic: the reply's last line ends with `?`.
+- The "? follow-up" tag is a heuristic: the reply's last line ends with `?`. Only permission prompts and question dialogs count as ▲ NEEDS INPUT.
+- Esc on a permission prompt probably leaves the agent on ▲ NEEDS INPUT (no hook fires, and `apply_title` only clears a working agent). Not yet confirmed or fixed.
 - Every new folder shows claude's "trust this folder?" dialog once, before status hooks run there.
 
 ## Optional, for you

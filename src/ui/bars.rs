@@ -28,14 +28,15 @@ pub fn draw_tab_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameR
         let active = active_agent == Some(agent.id);
         let base = if active { theme::panel() } else { Style::new() };
         let badge = agent_badge(app, agent.id);
-        let finished = badge.glyph == "✓"
-            || matches!(app.process_status(agent.id), ProcessStatus::Exited { .. });
+        let (marker, marker_style) = badge.marker();
+        let finished =
+            marker == "✓" || matches!(app.process_status(agent.id), ProcessStatus::Exited { .. });
         let name_style = match (active, finished) {
             (true, _) => theme::bright_bold(),
             (false, true) => theme::muted(),
             (false, false) => theme::text(),
         };
-        let start = row.text(&format!(" {} ", badge.glyph), base.patch(badge.style));
+        let start = row.text(&format!(" {marker} "), base.patch(marker_style));
         let name = row.text(&format!("{} ", agent.name), base.patch(name_style));
         record.click(
             Rect {

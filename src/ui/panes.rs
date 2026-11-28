@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
 use super::layout::{pane_areas, side_stack};
-use super::status::agent_badge;
+use super::status::{FOLLOW_UP_TAG, agent_badge};
 use super::{FrameRecord, PaneRegion, RowWriter, text_width, theme};
 use crate::app::{App, Command, PaneFocus, ProcessStatus};
 use crate::paths::display_path;
@@ -119,6 +119,9 @@ fn draw_agent_header(
         &format!("   {} {}{elapsed}", badge.glyph, badge.label),
         badge.style,
     );
+    if badge.follow_up.is_some() {
+        row.text(&format!("   {FOLLOW_UP_TAG}"), theme::follow_up());
+    }
     draw_scrollback_chip(app, agent.id, Style::new(), &mut row);
     if offer_link {
         let hint = "↳ no terminal linked  ";

@@ -7,7 +7,7 @@ use ratatui::style::Style;
 
 use super::layout::overview_areas;
 use super::panes::process_badge;
-use super::status::agent_badge;
+use super::status::{FOLLOW_UP_TAG, agent_badge};
 use super::{FrameRecord, RowWriter, text_width, theme};
 use crate::app::{App, Command, ProcessStatus};
 use crate::paths::display_path;
@@ -63,7 +63,8 @@ fn draw_agent_list(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRe
             if is_selected { " › " } else { "   " },
             base.patch(theme::bright_bold()),
         );
-        row.text(&format!("{} ", badge.glyph), base.patch(badge.style));
+        let (marker, marker_style) = badge.marker();
+        row.text(&format!("{marker} "), base.patch(marker_style));
         let name_style = match (badge.needs_input, is_selected) {
             (true, _) => theme::alert(),
             (false, true) => theme::bright_bold(),
@@ -112,6 +113,12 @@ fn draw_agent_list(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRe
             .and_then(|activity| activity.attention.as_deref())
         {
             row.text(&format!("    {question}"), base.patch(theme::alert()));
+        }
+        if let Some(question) = &badge.follow_up {
+            row.text(
+                &format!("    {FOLLOW_UP_TAG} · {question}"),
+                base.patch(theme::follow_up()),
+            );
         }
         record.click(row_area, Command::Open(agent.id));
     }
