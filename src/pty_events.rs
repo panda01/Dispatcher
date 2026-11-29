@@ -32,7 +32,7 @@ impl EventListener for PtyEventProxy {
             Event::TextAreaSizeRequest(formatter) => AppEvent::TextAreaSizeRequest(id, formatter),
             Event::ChildExit(status) => AppEvent::ChildExited(id, status.code()),
             Event::Exit => AppEvent::ChildExited(id, None),
-            Event::Title(title) => AppEvent::Title(id, title),
+            Event::Title(title) => AppEvent::Title(id, title, Instant::now()),
             // Bells and clipboard are not wired up yet; mouse-cursor and
             // blink changes don't matter inside a TUI.
             Event::ResetTitle

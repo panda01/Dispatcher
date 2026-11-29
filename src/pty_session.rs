@@ -116,6 +116,11 @@ pub fn stop_children(children: Vec<ChildProcess>) {
     }
 }
 
+/// Stops `child` on its own thread. Joining the handle waits until it is gone.
+pub fn stop_in_background(child: ChildProcess) -> JoinHandle<()> {
+    std::thread::spawn(move || stop_children(vec![child]))
+}
+
 pub struct PtySession {
     pub id: SessionId,
     term: Arc<FairMutex<EmulatedTerminal>>,
@@ -247,9 +252,11 @@ impl PtySession {
 
 impl Drop for PtySession {
     /// A session dropped with its child still running stops it in the background.
+    /// Nothing waits for that thread, so the app hands its closed processes to
+    /// `App::stop_in_background` instead and waits for them before quitting.
     fn drop(&mut self) {
         if let Some(child) = self.child.take() {
-            std::thread::spawn(move || stop_children(vec![child]));
+            stop_in_background(child);
         }
     }
 }

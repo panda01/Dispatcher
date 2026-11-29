@@ -4,6 +4,66 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-11-29 13:24 EST: Whole-repo code review: six fixes for wrong statuses, crashes and orphaned processes
+
+**Request.** "Can we do a code-review on the whole repo?" `/code-review` reported 15 findings, 4 of them important. Your review stop hook says to fix the important ones, verify them, and list the rest. In the plan review you also asked for two more to be fixed: closing an agent then quitting at once, and SIGHUP/SIGTERM. Both can leave claude running with no dispatcher.
+
+**1. A parallel tool's report could hide a permission prompt** (`src/agent_status.rs`, comments in `src/claude_hooks.rs` and `src/app_event.rs`).
+- **Cause.** Every hook is its own `dispatcher hook` process, so two hooks claude starts a few ms apart can connect in either order. When a tool running in parallel finished, its PostToolUse report could be stamped after another call's PermissionRequest. Every tool report meant "working", so the agent showed ◐ WORKING while claude was blocked. This also covers the related finding that any tool's progress cleared the prompt.
+- **Checked first** with `DISPATCHER_LOG_HOOKS=1` on a real permission prompt. PermissionRequest carries no `tool_use_id`, but its `tool_name` and `tool_input` match the PostToolUse of the same call exactly.
+- **Fix.** `HookEvent::ToolUse` is split into `ToolStarted` (PreToolUse) and `ToolFinished { call }` (PostToolUse). `PermissionRequest` carries its `call` too. While a prompt is open, a *different* call finishing is ignored; only the prompted call's own end clears it.
+- **A tool starting still clears it.** This differs from the plan, which would have ignored every other call's report. A real "No, with feedback" decline showed claude moving straight on to another tool (PreToolUse for ToolSearch). Ignoring that would have left ▲ NEEDS INPUT on an agent that was working.
+
+**2. A refused thread start killed the hook listener** (`src/claude_hooks.rs`).
+- **Cause.** `std::thread::spawn` per connection panics if the system refuses a thread. That killed the listener for good, and the panic hook restored your terminal while dispatcher kept running.
+- **Fix.** `thread::Builder` is used now. If the start fails, the report is read on the listener thread, bounded by the 2 s read timeout, so it isn't lost. The listener thread's own start failing fails startup with a message.
+
+**3. After Esc, a late hook report could bring back ◐ WORKING** (`src/agent_status.rs`, `src/app_event.rs`, `src/pty_events.rs`, `src/app.rs`).
+- **Cause.** `apply_title` switched to Idle without moving the status's stamp.
+- **Fix.** `AppEvent::Title` now carries the instant the PTY thread read the title, and `apply_title` makes it the stamp. A prompt sent after Esc still applies. That is why the stamp comes from the PTY thread rather than the main loop.
+
+**4. After a crash, a UI frame could land on your shell** (`src/host_terminal.rs`, `src/main.rs`).
+- **Fix.** Frames go through `HostOutput`. It holds stdout's lock while it checks a closed flag that `restore()` sets first, so a frame goes out whole before the restore or not at all.
+- **Side effect (intended, fail fast).** A panic on a background thread used to leave dispatcher running invisibly with raw mode off. Now the refused write ends it through the normal shutdown, with "writing to the terminal failed: the terminal was restored after a crash".
+
+**5. Closing or restarting a process, then quitting at once, could orphan it** (`src/pty_session.rs`, `src/app.rs`).
+- **Cause.** A closed process was stopped (SIGHUP → SIGTERM → SIGKILL) on a detached thread that dies when dispatcher exits. Claude ignores SIGHUP.
+- **Fix.** `App` keeps the handles of those stop threads (`stop_in_background`), and `shutdown` waits for them.
+
+**6. SIGHUP (closing the iTerm2 tab) and SIGTERM skipped the shutdown** (`Cargo.toml`, `src/main.rs`, `src/app_event.rs`, `src/app.rs`).
+- **Fix.** `signal-hook` was already in `Cargo.lock` through crossterm, so nothing new is downloaded. A signal thread turns SIGHUP and SIGTERM into `AppEvent::QuitSignal`, which quits without a confirmation through the normal shutdown. Children still get default signal actions, because caught signals reset on exec.
+
+**Verified end to end, before and after,** in the test tmux (`tmux -L dtest`, 160×48, clean env, release builds of the unchanged code and the fixed code). Scripts are in the session scratchpad under `repro/`.
+
+| Check | Unchanged code | Fixed |
+|---|---|---|
+| 1. `parallel_tools.sh`: PermissionRequest(Bash) then PostToolUse(Read), through the real `dispatcher hook` client | ◐ WORKING | ▲ NEEDS INPUT; the prompted call's PostToolUse → ◐; a new tool's PreToolUse → ◐ |
+| 1. Real claude, manual mode, approve | | ▲ → ◐ → ✓ |
+| 3. `esc_late_hook.sh`: a real claude turn (`ping` running), a report connects, Esc ×2 (vim mode), the report lands 1.5 s later | ○ IDLE → ◐ WORKING, stuck | stays ○ IDLE; the next prompt still goes ◐ → ✓ |
+| 5. `close_then_quit.sh`: a terminal running `trap '' HUP; exec sleep 6061`, close (y), q at once | `sleep 6061` orphaned | gone; log: "waiting for closed processes to stop (1)" |
+| 6. `signal_quit.sh` with SIGHUP, SIGTERM and `tmux kill-window`, with an idle claude agent and that terminal | dispatcher killed (exit 129), alternate screen left on, `sleep 6061` orphaned | ~0.6–0.8 s clean shutdown, exit 0, nothing left, screen and `stty` restored |
+| 4. Throwaway copies with test-only panic keys and a 50 ms slow-host delay, a pane running `yes`, background-thread panic ×3 | kept running invisibly with `yes` alive; frame bytes on the shell in 1 of 3 | quit 3 of 3 with the message above, nothing drawn, `yes` stopped |
+
+- **Restart-then-quit** didn't orphan in either build. The quit also stops the replacement process, which takes long enough for the old one to finish stopping. Both paths now go through the same code.
+- **The main-thread panic race** (the finding's own scenario) wasn't reproducible in either build. The process exits within ms of the restore, and stdout's lock already ordered a frame that was mid-write.
+- **The thread-start failure (2)** can't be forced safely on macOS. Normal hook traffic worked in every run above.
+- **Tokens spent:** a few tiny claude turns ("mkdir …, reply ok", the `ping` turn, "reply with just: ok").
+
+**Tests** (93, up from 86):
+- a parallel tool finishing leaves the prompt open, and the prompted call's end clears it;
+- a tool starting after a prompt means claude moved on;
+- a report sent before an interrupt is outdated, and a new prompt still counts;
+- `App::shutdown` waits for a closed process that ignores SIGHUP. It fails, and leaves the orphan, when the wait is taken out;
+- a quit signal quits without asking;
+- SIGTERM becomes `QuitSignal`;
+- `HostOutput` refuses writes after a restore.
+
+All CI steps are clean: fmt, clippy `-D warnings`, the release build, `cargo test` (five runs in a row) and `cargo audit`.
+
+**Not fixed, listed in TODO.md:** the 8 minor findings (logging details, Tab spacing, a test helper, a timing-dependent test).
+
+---
+
 ## 2026-11-29 11:51 EST: Hook order, part two: `dispatcher hook` connects before reading the report
 
 **Request.** Your new review hook (a Stop hook in `~/.claude/settings.json`) ran `/code-review` on the work below. It found one serious problem, and the hook says to fix serious findings, check them, and list the rest.

@@ -15,7 +15,7 @@ pub type ColorReplyFormatter = Arc<dyn Fn(Rgb) -> String + Sync + Send + 'static
 pub type SizeReplyFormatter = Arc<dyn Fn(WindowSize) -> String + Sync + Send + 'static>;
 
 /// Everything the main loop reacts to. Produced by the input thread, the
-/// per-session PTY threads, the hook server and the frame writer.
+/// per-session PTY threads, the hook server, the frame writer and the signal thread.
 pub enum AppEvent {
     /// A key, paste, mouse or resize event, and when the input thread read it.
     Input(crossterm::event::Event, Instant),
@@ -28,13 +28,17 @@ pub enum AppEvent {
     TextAreaSizeRequest(SessionId, SizeReplyFormatter),
     /// `None` when the process ended without an exit status (killed by a signal).
     ChildExited(SessionId, Option<i32>),
-    /// A claude hook fired in the process of this session. The instant its
-    /// connection was accepted gives the order claude sent the reports in.
+    /// A claude hook fired in the process of this session, with the instant its
+    /// connection was accepted. That is the order claude sent the reports in for
+    /// hooks it runs one after another. Hooks of tools running in parallel can
+    /// connect in either order (see `AgentActivity::apply`).
     ClaudeHook(SessionId, HookEvent, Instant),
-    /// The program set its window title (OSC 0/2).
-    Title(SessionId, String),
+    /// The program set its window title (OSC 0/2), and when its output was parsed.
+    Title(SessionId, String, Instant),
     /// A frame reached the host terminal.
     FrameWritten(FrameWritten),
     /// Writing to the host terminal failed; nothing more can be shown.
     OutputFailed(String),
+    /// SIGHUP (the iTerm2 tab or window closed) or SIGTERM: quit through the normal shutdown.
+    QuitSignal(&'static str),
 }

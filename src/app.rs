@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Scroll;
@@ -27,7 +28,7 @@ use crate::prompt::{
     ConfirmAction, Confirmation, LinkChoice, LinkTerminalForm, NewAgentForm, NewAgentStep,
     NewTerminalForm, Prompt, PromptKind, PromptOutcome, TerminalField, TextField,
 };
-use crate::pty_session::{PaneSize, PtySession, stop_children};
+use crate::pty_session::{PaneSize, PtySession, stop_children, stop_in_background};
 use crate::spawn_spec::{SpawnSpec, claude_spec, shell_spec};
 use crate::terminal_view::CursorPlacement;
 use crate::ui::layout::{pane_areas, screen_areas, shell_pane_size};
@@ -130,6 +131,8 @@ pub struct App {
     log_hooks: bool,
     /// Follows every key to the screen and logs the slow ones.
     latency: LatencyLog,
+    /// Closed or replaced processes still being stopped; `shutdown` waits for them.
+    stopping: Vec<JoinHandle<()>>,
     pub should_quit: bool,
     pub fatal_error: Option<String>,
 }
@@ -164,6 +167,7 @@ impl App {
             log_keys: std::env::var("DISPATCHER_LOG_KEYS").is_ok_and(|value| value == "1"),
             log_hooks: std::env::var("DISPATCHER_LOG_HOOKS").is_ok_and(|value| value == "1"),
             latency: LatencyLog::default(),
+            stopping: Vec::new(),
             should_quit: false,
             fatal_error: None,
         }
@@ -188,6 +192,11 @@ impl App {
             AppEvent::FrameWritten(written) => self.latency.frame_written(written),
             AppEvent::OutputFailed(message) => {
                 self.fatal_error = Some(format!("writing to the terminal failed: {message}"));
+                self.should_quit = true;
+            }
+            // No confirmation: the tab is closing, or someone asked dispatcher to stop.
+            AppEvent::QuitSignal(signal) => {
+                log(format!("got {signal}: stopping every process and quitting"));
                 self.should_quit = true;
             }
             AppEvent::PtyWrite(session, bytes) => {
@@ -221,7 +230,7 @@ impl App {
                     process.exited_at.get_or_insert_with(Instant::now);
                 }
             }
-            AppEvent::Title(session, title) => {
+            AppEvent::Title(session, title, seen_at) => {
                 if self.log_hooks {
                     log(format!("title from session {session}: {title:?}"));
                 }
@@ -229,7 +238,7 @@ impl App {
                     .item_for_session(session)
                     .and_then(|agent| self.activities.get_mut(&agent))
                 {
-                    activity.apply_title(&title);
+                    activity.apply_title(&title, seen_at);
                 }
             }
             AppEvent::ClaudeHook(session, event, sent_at) => {
@@ -260,7 +269,7 @@ impl App {
         record.cursor
     }
 
-    /// Stops every child before the app exits.
+    /// Stops every child before the app exits, including closed ones still stopping.
     pub fn shutdown(&mut self) {
         let children = self
             .processes
@@ -268,6 +277,24 @@ impl App {
             .filter_map(|process| process.pty.take_child())
             .collect();
         stop_children(children);
+        self.stopping.retain(|stopping| !stopping.is_finished());
+        if !self.stopping.is_empty() {
+            log(format!(
+                "waiting for closed processes to stop ({})",
+                self.stopping.len()
+            ));
+        }
+        for stopping in self.stopping.drain(..) {
+            let _ = stopping.join();
+        }
+    }
+
+    /// Stops a closed or replaced process without holding up the UI.
+    fn stop_in_background(&mut self, mut process: Process) {
+        self.stopping.retain(|stopping| !stopping.is_finished());
+        if let Some(child) = process.pty.take_child() {
+            self.stopping.push(stop_in_background(child));
+        }
     }
 
     pub fn process_status(&self, item: ItemId) -> ProcessStatus {
@@ -1008,8 +1035,9 @@ impl App {
     fn confirm(&mut self, action: ConfirmAction) {
         match action {
             ConfirmAction::CloseAgent(agent) => {
-                // Dropping the process stops it in the background.
-                self.processes.remove(&agent);
+                if let Some(process) = self.processes.remove(&agent) {
+                    self.stop_in_background(process);
+                }
                 self.activities.remove(&agent);
                 self.dismissed_alerts.remove(&agent);
                 self.workspace.remove_agent(agent);
@@ -1018,7 +1046,9 @@ impl App {
                 }
             }
             ConfirmAction::CloseTerminal(terminal) => {
-                self.processes.remove(&terminal);
+                if let Some(process) = self.processes.remove(&terminal) {
+                    self.stop_in_background(process);
+                }
                 self.workspace.remove_terminal(terminal);
                 self.unfocus_shell(terminal);
                 if self.view == (View::Terminal { terminal }) {
@@ -1042,8 +1072,7 @@ impl App {
         log(format!("starting session {session}: {}", spec.describe()));
         let pty = PtySession::spawn(session, &spec, size, self.app_events.clone())?;
         self.next_session_id = session;
-        // Replacing an old process drops it, which stops it in the background.
-        self.processes.insert(
+        let replaced = self.processes.insert(
             item,
             Process {
                 pty,
@@ -1051,6 +1080,9 @@ impl App {
                 exited_at: None,
             },
         );
+        if let Some(process) = replaced {
+            self.stop_in_background(process);
+        }
         if self.workspace.agent(item).is_some() {
             self.activities.insert(item, AgentActivity::starting());
         }
@@ -1296,5 +1328,49 @@ mod tests {
         );
         // A shell on the normal screen.
         assert_eq!(wheel_action(TermMode::default()), WheelAction::ScrollBack);
+    }
+
+    fn process_running(command_line: &str) -> bool {
+        std::process::Command::new("pgrep")
+            .args(["-f", command_line])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    #[test]
+    fn quitting_waits_for_a_closed_process_that_ignores_the_hang_up() {
+        // Like claude, it ignores SIGHUP, so stopping it takes the SIGTERM step too.
+        const MARKER: &str = "sleep 60617";
+        // Only the exec'd sleep, not the shell that sets the trap first.
+        let trap_set = || process_running(&format!("^{MARKER}$"));
+        let mut app = app_without_processes();
+        let terminal = app.workspace.add_terminal(
+            Path::new("/tmp"),
+            Some(format!("trap '' HUP; exec {MARKER}")),
+            None,
+        );
+        app.start_process(terminal).unwrap();
+        let started = Instant::now();
+        while !trap_set() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{MARKER} never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.confirm(ConfirmAction::CloseTerminal(terminal));
+        app.shutdown();
+        assert!(
+            !trap_set(),
+            "the closed terminal's process outlived dispatcher"
+        );
+    }
+
+    #[test]
+    fn a_quit_signal_quits_without_asking() {
+        let mut app = app_without_processes();
+        app.handle(AppEvent::QuitSignal("SIGHUP"));
+        assert!(app.should_quit);
+        assert!(app.prompt.is_none());
     }
 }

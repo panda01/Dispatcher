@@ -24,9 +24,15 @@ pub enum AgentStatus {
 pub enum HookEvent {
     SessionStart,
     UserPromptSubmit,
-    ToolUse,
+    /// PreToolUse: claude started a tool call.
+    ToolStarted,
+    /// PostToolUse or PostToolUseFailure: a tool call ended.
+    ToolFinished {
+        call: ToolCall,
+    },
     PermissionRequest {
         question: String,
+        call: ToolCall,
     },
     /// `notification_type` with its message.
     Notification {
@@ -43,6 +49,14 @@ pub enum HookEvent {
     Other(String),
 }
 
+/// One tool call as claude's hooks describe it. A PermissionRequest carries no
+/// `tool_use_id`, so the tool's name and input tie it to the call's other reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub tool_name: String,
+    pub tool_input: Value,
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentActivity {
     pub status: AgentStatus,
@@ -54,6 +68,8 @@ pub struct AgentActivity {
     pub follow_up: Option<String>,
     /// When the report behind the current status was sent.
     status_sent_at: Option<Instant>,
+    /// The tool call an open permission prompt is about.
+    permission_call: Option<ToolCall>,
 }
 
 impl AgentActivity {
@@ -64,6 +80,7 @@ impl AgentActivity {
             attention: None,
             follow_up: None,
             status_sent_at: None,
+            permission_call: None,
         }
     }
 
@@ -76,7 +93,9 @@ impl AgentActivity {
         let Some((status, attention)) = transition(event) else {
             return;
         };
-        if self.status_sent_at.is_some_and(|latest| sent_at < latest) {
+        if self.status_sent_at.is_some_and(|latest| sent_at < latest)
+            || self.is_other_tool_finishing(event)
+        {
             return;
         }
         self.status_sent_at = Some(sent_at);
@@ -89,6 +108,23 @@ impl AgentActivity {
             HookEvent::Stop { last_message } => final_question(last_message),
             _ => None,
         };
+        self.permission_call = match event {
+            HookEvent::PermissionRequest { call, .. } => Some(call.clone()),
+            _ => None,
+        };
+    }
+
+    /// A tool running in parallel can finish while claude still waits on a
+    /// permission prompt for another call. Every hook is its own process, so the
+    /// two reports can connect in either order and their stamps can't tell which
+    /// came first. Only the prompted call's own end means the prompt was
+    /// answered. A tool *starting* after the prompt does too: claude moved on,
+    /// for example after the user declined with feedback.
+    fn is_other_tool_finishing(&self, event: &HookEvent) -> bool {
+        match (event, &self.permission_call) {
+            (HookEvent::ToolFinished { call }, Some(prompted)) => call != prompted,
+            _ => false,
+        }
     }
 
     pub fn needs_input(&self) -> bool {
@@ -97,12 +133,15 @@ impl AgentActivity {
 
     /// Claude fires no hook when the user interrupts a turn with Esc, but its
     /// window title goes back to "✳ name" (it shows a spinner while working).
-    /// A Stop hook arriving afterwards still wins.
-    pub fn apply_title(&mut self, title: &str) {
+    /// `seen_at` is when the title was read from claude's output. It becomes the
+    /// status's stamp, so a report sent before the interrupt but read after it
+    /// can't put the agent back on working. A report sent afterwards still wins.
+    pub fn apply_title(&mut self, title: &str, seen_at: Instant) {
         if self.status == AgentStatus::Working && title_shows_idle(title) {
             self.status = AgentStatus::Idle;
             self.since = Instant::now();
             self.attention = None;
+            self.status_sent_at = Some(seen_at);
         }
     }
 }
@@ -116,8 +155,10 @@ fn title_shows_idle(title: &str) -> bool {
 fn transition(event: &HookEvent) -> Option<(AgentStatus, Option<String>)> {
     match event {
         HookEvent::SessionStart => Some((AgentStatus::Idle, None)),
-        HookEvent::UserPromptSubmit | HookEvent::ToolUse => Some((AgentStatus::Working, None)),
-        HookEvent::PermissionRequest { question } => {
+        HookEvent::UserPromptSubmit | HookEvent::ToolStarted | HookEvent::ToolFinished { .. } => {
+            Some((AgentStatus::Working, None))
+        }
+        HookEvent::PermissionRequest { question, .. } => {
             Some((AgentStatus::NeedsInput, Some(question.clone())))
         }
         HookEvent::Notification { kind, message } if kind == "elicitation_dialog" => {
@@ -152,16 +193,20 @@ pub fn parse_hook_payload(payload: &str) -> anyhow::Result<HookEvent> {
             .unwrap_or_default()
             .to_string()
     };
+    let tool_call = || ToolCall {
+        tool_name: field("tool_name"),
+        tool_input: json.get("tool_input").cloned().unwrap_or_default(),
+    };
     let event_name = field("hook_event_name");
     Ok(match event_name.as_str() {
         "SessionStart" => HookEvent::SessionStart,
         "UserPromptSubmit" => HookEvent::UserPromptSubmit,
-        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => HookEvent::ToolUse,
+        "PreToolUse" => HookEvent::ToolStarted,
+        "PostToolUse" | "PostToolUseFailure" => HookEvent::ToolFinished { call: tool_call() },
         "PermissionRequest" => {
-            let cwd = field("cwd");
-            let question =
-                permission_question(&field("tool_name"), json.get("tool_input"), Path::new(&cwd));
-            HookEvent::PermissionRequest { question }
+            let call = tool_call();
+            let question = permission_question(&call, Path::new(&field("cwd")));
+            HookEvent::PermissionRequest { question, call }
         }
         "Notification" => HookEvent::Notification {
             kind: field("notification_type"),
@@ -185,10 +230,10 @@ pub fn parse_hook_payload(payload: &str) -> anyhow::Result<HookEvent> {
 }
 
 /// "Allow this edit to src/routes.ts?" from a permission request's tool and input.
-fn permission_question(tool_name: &str, tool_input: Option<&Value>, cwd: &Path) -> String {
+fn permission_question(call: &ToolCall, cwd: &Path) -> String {
     let input = |name: &str| {
-        tool_input
-            .and_then(|input| input.get(name))
+        call.tool_input
+            .get(name)
             .and_then(Value::as_str)
             .unwrap_or_default()
     };
@@ -196,7 +241,7 @@ fn permission_question(tool_name: &str, tool_input: Option<&Value>, cwd: &Path) 
         let path = Path::new(path);
         path.strip_prefix(cwd).unwrap_or(path).display().to_string()
     };
-    match tool_name {
+    match call.tool_name.as_str() {
         "Edit" | "MultiEdit" => format!("Allow this edit to {}?", relative(input("file_path"))),
         "Write" => format!("Allow writing {}?", relative(input("file_path"))),
         "NotebookEdit" => format!("Allow this edit to {}?", relative(input("notebook_path"))),
@@ -313,10 +358,53 @@ mod tests {
     fn tool_use_after_a_permission_prompt_means_working_again() {
         let activity = activity_after(&[
             r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
-            r#"{"hook_event_name":"PostToolUse","tool_name":"Bash"}"#,
+            r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
         ]);
         assert_eq!(activity.status, AgentStatus::Working);
         assert_eq!(activity.attention, None);
+    }
+
+    #[test]
+    fn a_parallel_tool_finishing_leaves_a_permission_prompt_open() {
+        let mut activity = activity_after(&[
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm x"}}"#,
+            // Read ran in parallel; its report is stamped after the prompt's.
+            r#"{"hook_event_name":"PostToolUse","tool_name":"Read","tool_input":{"file_path":"/tmp/foo"}}"#,
+        ]);
+        assert_eq!(activity.status, AgentStatus::NeedsInput);
+        assert_eq!(activity.attention.as_deref(), Some("Allow running `rm x`?"));
+        let approved = parse_hook_payload(
+            r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"rm x"}}"#,
+        )
+        .unwrap();
+        activity.apply(&approved, Instant::now());
+        assert_eq!(activity.status, AgentStatus::Working);
+    }
+
+    #[test]
+    fn a_tool_starting_after_a_permission_prompt_means_claude_moved_on() {
+        // The user declined with feedback, and claude tried something else.
+        let activity = activity_after(&[
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm x"}}"#,
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Glob","tool_input":{"pattern":"*"}}"#,
+        ]);
+        assert_eq!(activity.status, AgentStatus::Working);
+        assert_eq!(activity.attention, None);
+    }
+
+    #[test]
+    fn a_report_sent_before_an_interrupt_is_outdated() {
+        let started = Instant::now();
+        let at = |ms| started + std::time::Duration::from_millis(ms);
+        let mut activity = AgentActivity::starting();
+        activity.apply(&HookEvent::UserPromptSubmit, at(0));
+        activity.apply_title("✳ gamma", at(20));
+        // Sent while claude still worked, read after the interrupt.
+        activity.apply(&HookEvent::ToolStarted, at(10));
+        assert_eq!(activity.status, AgentStatus::Idle);
+        // A new prompt after the interrupt still counts.
+        activity.apply(&HookEvent::UserPromptSubmit, at(30));
+        assert_eq!(activity.status, AgentStatus::Working);
     }
 
     #[test]
@@ -343,7 +431,7 @@ mod tests {
         activity.apply(&HookEvent::UserPromptSubmit, Instant::now());
         let started_working = activity.since;
         std::thread::sleep(std::time::Duration::from_millis(5));
-        activity.apply(&HookEvent::ToolUse, Instant::now());
+        activity.apply(&HookEvent::ToolStarted, Instant::now());
         assert_eq!(activity.since, started_working);
     }
 
@@ -358,7 +446,7 @@ mod tests {
         .unwrap();
         activity.apply(&permission, permission_sent);
         // Sent earlier, but a large report takes longer to read, so it arrives last.
-        activity.apply(&HookEvent::ToolUse, tool_finished_sent);
+        activity.apply(&HookEvent::ToolStarted, tool_finished_sent);
         assert_eq!(activity.status, AgentStatus::NeedsInput);
         assert_eq!(activity.attention.as_deref(), Some("Allow running `ls`?"));
     }
@@ -367,9 +455,9 @@ mod tests {
     fn an_idle_title_ends_an_interrupted_turn() {
         let mut activity = AgentActivity::starting();
         activity.apply(&HookEvent::UserPromptSubmit, Instant::now());
-        activity.apply_title("◐ gamma");
+        activity.apply_title("◐ gamma", Instant::now());
         assert_eq!(activity.status, AgentStatus::Working);
-        activity.apply_title("✳ gamma");
+        activity.apply_title("✳ gamma", Instant::now());
         assert_eq!(activity.status, AgentStatus::Idle);
     }
 
@@ -382,7 +470,7 @@ mod tests {
             },
             Instant::now(),
         );
-        activity.apply_title("✳ gamma");
+        activity.apply_title("✳ gamma", Instant::now());
         assert_eq!(activity.status, AgentStatus::Done);
         assert_eq!(activity.follow_up.as_deref(), Some("Should I continue?"));
         activity.apply(
@@ -391,7 +479,7 @@ mod tests {
             },
             Instant::now(),
         );
-        activity.apply_title("✳ gamma");
+        activity.apply_title("✳ gamma", Instant::now());
         assert_eq!(activity.status, AgentStatus::Done);
     }
 

@@ -17,7 +17,6 @@ mod terminal_view;
 mod ui;
 mod workspace;
 
-use std::io::stdout;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -27,10 +26,13 @@ use crossterm::execute;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
+use signal_hook::consts::{SIGHUP, SIGTERM};
+use signal_hook::iterator::Signals;
 
 use crate::app::{App, ClaudeLaunch};
 use crate::app_event::AppEvent;
 use crate::frame_writer::{FIRST_FRAME, FrameSender, FrameWriter};
+use crate::host_terminal::HostOutput;
 use crate::logging::log;
 
 /// Redraws are capped at ~120 per second; bursts of output merge into one frame.
@@ -80,10 +82,11 @@ fn run_ui(
     cwd: &std::path::Path,
 ) -> Result<()> {
     let (app_events, events) = mpsc::channel();
-    let (frame_writer, mut frame_sender) = frame_writer::start(stdout(), app_events.clone())?;
+    let (frame_writer, mut frame_sender) = frame_writer::start(HostOutput, app_events.clone())?;
     let mut terminal =
         Terminal::new(CrosstermBackend::new(frame_writer)).context("starting ratatui")?;
     spawn_input_thread(app_events.clone());
+    spawn_signal_thread(app_events.clone())?;
     let hook_server = claude_hooks::start_hook_server(app_events.clone())?;
     let dispatcher_exe = std::env::current_exe()
         .context("finding dispatcher's own executable for claude's hooks")?;
@@ -132,6 +135,32 @@ fn spawn_input_thread(app_events: Sender<AppEvent>) {
             }
         }
     });
+}
+
+/// Closing the iTerm2 tab sends SIGHUP, and `kill` sends SIGTERM. By default
+/// either ends dispatcher on the spot: the terminal isn't restored and children
+/// that ignore SIGHUP keep running. Here both quit through the normal shutdown.
+/// Registered before any child starts. Children still get the default actions,
+/// because caught signals are reset when a child execs.
+fn spawn_signal_thread(app_events: Sender<AppEvent>) -> Result<()> {
+    let mut signals =
+        Signals::new([SIGHUP, SIGTERM]).context("listening for SIGHUP and SIGTERM")?;
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            for signal in signals.forever() {
+                let name = if signal == SIGHUP {
+                    "SIGHUP"
+                } else {
+                    "SIGTERM"
+                };
+                if app_events.send(AppEvent::QuitSignal(name)).is_err() {
+                    return;
+                }
+            }
+        })
+        .context("starting the signal thread")?;
+    Ok(())
 }
 
 fn run_event_loop(
@@ -201,4 +230,20 @@ fn run_event_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sigterm_asks_the_app_to_quit() {
+        let (app_events, events) = mpsc::channel();
+        spawn_signal_thread(app_events).unwrap();
+        signal_hook::low_level::raise(SIGTERM).unwrap();
+        match events.recv_timeout(Duration::from_secs(2)) {
+            Ok(AppEvent::QuitSignal("SIGTERM")) => {}
+            _ => panic!("expected QuitSignal(\"SIGTERM\")"),
+        }
+    }
 }

@@ -51,6 +51,13 @@ What's done and what's left. Details and reasons for each change are in `AI_JOUR
 - [x] **Two serious code-review findings fixed** (2026-11-29):
   - out-of-order hook reports could leave an agent on the wrong status;
   - Tab in a big folder froze the app.
+- [x] **Whole-repo code review: six fixes** (2026-11-29):
+  - a tool finishing in parallel no longer hides another call's permission prompt;
+  - a refused thread start no longer kills the hook listener;
+  - after Esc, a late hook report can't bring back ◐ WORKING;
+  - after a crash, no frame lands on your shell, and a crash on a background thread quits instead of running on invisibly;
+  - closing or restarting a process, then quitting at once, no longer orphans it;
+  - SIGHUP (closing the iTerm2 tab) and SIGTERM go through the normal shutdown.
 - [x] **Your `~/.zshrc`** skips the tmux picker inside dispatcher.
 - [x] **`git init` and first commits** (done by you).
 
@@ -131,8 +138,7 @@ If rich web panes inside dispatcher become important, that's the case for the de
 ## Smaller code-review findings (2026-11-29, not fixed yet)
 - [ ] **Slow-key log:** any output from the program counts as a key's answer, so lag while claude streams can be missed. Count only a cursor move, or a change to the character under the cursor.
 - [ ] **`waited … for session N's screen` lines:** no once-a-second limit, and each is written while the lock is held. Fold them into the `slow second:` line.
-- [ ] **Frame writer:** after a crash, it can write one last frame onto your shell. It also starts each frame with an empty buffer.
-- [ ] **Hook listener:** dies for good if the system refuses a new thread.
+- [ ] **Frame writer:** starts each frame with an empty buffer. (The crash half is fixed.)
 - [ ] **Log wording:** "got no output" repeats the session id once per key, and the key total includes keys that never showed up.
 - [ ] **Folder field:**
   - a long path pushes the name field off the right edge;
@@ -142,8 +148,6 @@ If rich web panes inside dispatcher become important, that's the case for the de
 - [ ] **Tests:**
   - `TempTree::new` panics when given files but no folders;
   - `tab_keeps_relative_and_home_paths_as_typed` fails when your home folder has only hidden folders.
-- [ ] **Esc interrupt vs. late hooks:** after Esc, a hook report sent before the interrupt but arriving after it can put the agent back on ◐ WORKING. `apply_title` should also move the status's sent-at stamp.
-- [ ] **Hook listener thread failure:** a failed thread start also restores your terminal while dispatcher keeps running, besides stopping hooks.
 - [ ] **Tab in the folder field:**
   - says "no matching folders" for a folder it can't read; it should say why;
   - always completes from the end of the text, wherever the cursor is.
@@ -151,11 +155,17 @@ If rich web panes inside dispatcher become important, that's the case for the de
   - the last slow second before quitting is never written;
   - a report only comes out when the next event arrives;
   - keys sent to a program that then exits are reported as "got no output".
+- [ ] **Also from the whole-repo review (2026-11-29):**
+  - `reports_keep_the_order_their_hooks_started_in` relies on a 30 ms sleep and could fail on a loaded CI runner;
+  - when `dispatcher hook` can't read claude's stdin, the error says "sending the hook to dispatcher";
+  - "first frame drawn N ms after launch" measures when the main loop handled the event, not when the frame was written;
+  - silent keys (a password prompt, an ignored key) count as "got no output", and towards the key total.
 
 ## Known limits (not scheduled)
 - Selecting text with the mouse needs Option-drag, because dispatcher captures the mouse.
 - The "? follow-up" tag is a heuristic: the reply's last line ends with `?`. Only permission prompts and question dialogs count as ▲ NEEDS INPUT.
-- Esc on a permission prompt probably leaves the agent on ▲ NEEDS INPUT (no hook fires, and `apply_title` only clears a working agent). Not yet confirmed or fixed.
+- Declining a permission prompt with plain "No" or Esc leaves the agent on ▲ NEEDS INPUT until the next prompt. Confirmed 2026-11-29: no hook fires, and `apply_title` only clears a working agent. Declining *with feedback* is fine: claude's next tool clears it.
+- While a permission prompt is open, a tool that *starts* (PreToolUse) clears it, because that's how claude moving on after a decline looks. A parallel tool whose start is reported after the other call's prompt would clear it too. That's rare: the prompt only comes after its own call's PreToolUse hook has finished.
 - Every new folder shows claude's "trust this folder?" dialog once, before status hooks run there.
 - **The typing lag in real use isn't reproduced yet.** The logs will show where the time goes next time it happens.
 - **Deferred from the 2026-11-28 typing work,** because the test runs showed no effect:

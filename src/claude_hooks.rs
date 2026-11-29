@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -72,24 +73,47 @@ pub fn start_hook_server(app_events: Sender<AppEvent>) -> Result<HookServer> {
     let listener = UnixListener::bind(&socket_path)
         .with_context(|| format!("listening for claude hooks on {}", socket_path.display()))?;
     let log_payloads = std::env::var("DISPATCHER_LOG_HOOKS").is_ok_and(|value| value == "1");
-    std::thread::spawn(move || {
-        for connection in listener.incoming() {
-            match connection {
-                // Each report on its own thread: one slow or stalled hook must not
-                // hold up the others (claude waits for every hook it runs). The
-                // threads can finish out of order; `connected_at` keeps the order.
-                Ok(stream) => {
-                    let connected_at = Instant::now();
-                    let app_events = app_events.clone();
-                    std::thread::spawn(move || {
-                        receive_report(stream, connected_at, &app_events, log_payloads)
-                    });
+    std::thread::Builder::new()
+        .name("hook listener".into())
+        .spawn(move || {
+            for connection in listener.incoming() {
+                match connection {
+                    Ok(stream) => {
+                        receive_in_background(Arc::new(stream), &app_events, log_payloads)
+                    }
+                    Err(error) => log(format!("hook connection failed: {error}")),
                 }
-                Err(error) => log(format!("hook connection failed: {error}")),
             }
-        }
-    });
+        })
+        .context("starting the thread that listens for claude hooks")?;
     Ok(HookServer { socket_path })
+}
+
+/// Each report on its own thread: one slow or stalled hook must not hold up the
+/// others (claude waits for every hook it runs). The threads can finish out of
+/// order; `connected_at` keeps the order for hooks claude runs one after another.
+/// If the system refuses a thread, the report is read right here instead, so it
+/// isn't lost and the listener keeps running.
+fn receive_in_background(
+    stream: Arc<UnixStream>,
+    app_events: &Sender<AppEvent>,
+    log_payloads: bool,
+) {
+    let connected_at = Instant::now();
+    let report = {
+        let stream = Arc::clone(&stream);
+        let app_events = app_events.clone();
+        move || receive_report(&stream, connected_at, &app_events, log_payloads)
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name("hook report".into())
+        .spawn(report)
+    {
+        log(format!(
+            "couldn't start a thread for a hook report ({error}); reading it on the listener thread"
+        ));
+        receive_report(&stream, connected_at, app_events, log_payloads);
+    }
 }
 
 fn socket_path_for(pid: u32) -> PathBuf {
@@ -122,7 +146,7 @@ fn remove_sockets_of_dead_dispatchers() {
 
 /// One connection = one hook call: the session id on the first line, then the hook's JSON.
 fn receive_report(
-    mut stream: UnixStream,
+    mut stream: &UnixStream,
     connected_at: Instant,
     app_events: &Sender<AppEvent>,
     log_payloads: bool,
@@ -287,7 +311,7 @@ mod tests {
         let (arrived_first, started_second_at) = next_report(&events);
         let (arrived_last, started_first_at) = next_report(&events);
         assert!(matches!(arrived_first, HookEvent::Stop { .. }));
-        assert_eq!(arrived_last, HookEvent::ToolUse);
+        assert!(matches!(arrived_last, HookEvent::ToolFinished { .. }));
         assert!(
             started_first_at < started_second_at,
             "the report that arrived last was sent first"
