@@ -8,7 +8,8 @@ use ratatui::style::Style;
 use super::status::agent_badge;
 use super::{FrameRecord, RowWriter, text_width, theme};
 use crate::app::{App, Command, PaneFocus, ProcessStatus, View};
-use crate::prompt::{AgentField, Prompt, PromptKind, TerminalField, TextField};
+use crate::paths::display_path;
+use crate::prompt::{FolderCompletion, NewAgentStep, Prompt, PromptKind, TerminalField, TextField};
 use crate::terminal_view::CursorPlacement;
 
 pub fn draw_tab_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
@@ -212,23 +213,30 @@ pub fn draw_prompt_bar(
     let hints = match &prompt.kind {
         PromptKind::NewAgent(form) => {
             row.text(" new agent   ", base.patch(theme::muted()));
-            let name_focused = form.focus == AgentField::Name;
-            row.text("name › ", label(name_focused));
-            // The placeholder is the name the agent will get if this stays empty.
-            let default_name = app.default_agent_name(form.directory.text());
-            let placeholder = default_name.as_deref().unwrap_or("name of the folder");
-            write_field(&mut row, &form.name, name_focused, placeholder, &mut cursor);
-            row.text("    ", base);
-            let directory_focused = form.focus == AgentField::Directory;
-            row.text("in › ", label(directory_focused));
-            write_field(
-                &mut row,
-                &form.directory,
-                directory_focused,
-                "",
-                &mut cursor,
-            );
-            "enter start · tab switch field · esc cancel"
+            match &form.step {
+                NewAgentStep::Folder => {
+                    row.text("in › ", label(true));
+                    write_field(&mut row, &form.directory, true, "", &mut cursor);
+                    if let Some(completion) = &form.completion {
+                        row.text("    ", base);
+                        // Leave room for the hints, which are drawn last.
+                        let room_end = (area.x + area.width)
+                            .saturating_sub(text_width(FOLDER_STEP_HINTS) + 1 + HINT_GAP);
+                        write_folder_matches(&mut row, completion, room_end);
+                    }
+                    FOLDER_STEP_HINTS
+                }
+                NewAgentStep::Name { cwd } => {
+                    row.text("in ", label(false));
+                    row.text(&display_path(cwd), base.patch(theme::text()));
+                    row.text("    ", base);
+                    row.text("name › ", label(true));
+                    // The placeholder is the name the agent will get if this stays empty.
+                    let default_name = app.default_agent_name(cwd);
+                    write_field(&mut row, &form.name, true, &default_name, &mut cursor);
+                    "enter start · esc back"
+                }
+            }
         }
         PromptKind::NewTerminal(form) => {
             row.text(" new terminal   ", base.patch(theme::muted()));
@@ -297,11 +305,78 @@ pub fn draw_prompt_bar(
     if let Some(error) = &prompt.error {
         row.text(&format!("    ✕ {error}"), base.patch(theme::error()));
     }
-    if !hints.is_empty() {
-        row.align_right(text_width(hints) + 1);
+    // The hints give way when what's in the bar leaves no room for them.
+    let hints_width = text_width(hints) + 1;
+    if !hints.is_empty() && row.x() + HINT_GAP + hints_width <= area.x + area.width {
+        row.align_right(hints_width);
         row.text(hints, base.patch(theme::muted()));
     }
     record.cursor = cursor;
+}
+
+const FOLDER_STEP_HINTS: &str = "tab complete · enter next · esc cancel";
+/// Columns kept free between the folder matches and the hints.
+const HINT_GAP: u16 = 2;
+/// Room kept for the `  +N` count of matches that don't fit.
+const MORE_MATCHES_WIDTH: u16 = 6;
+const MATCH_SEPARATOR: &str = "  ";
+
+/// Lists the folders a Tab offered, up to column `room_end`. The selected one is
+/// highlighted and always shown; `+N` counts the ones that don't fit.
+fn write_folder_matches(row: &mut RowWriter, completion: &FolderCompletion, room_end: u16) {
+    let base = theme::panel();
+    let names = &completion.matches.names;
+    if names.is_empty() {
+        row.text("no matching folders", base.patch(theme::muted()));
+        return;
+    }
+    let room = room_end.saturating_sub(row.x());
+    let (start, end) = visible_matches(names, completion.selected, room);
+    for (index, name) in names.iter().enumerate().take(end).skip(start) {
+        if index > start {
+            row.text(MATCH_SEPARATOR, base);
+        }
+        let style = if completion.selected == Some(index) {
+            theme::selected().fg(theme::BRIGHT)
+        } else {
+            base.patch(theme::muted())
+        };
+        row.text(name, style);
+    }
+    let hidden = names.len() - (end - start);
+    if hidden > 0 {
+        row.text(&format!("  +{hidden}"), base.patch(theme::muted()));
+    }
+}
+
+/// The range of `names` to draw in `room` columns: from the start, or from the
+/// selected match when it wouldn't fit otherwise. Always at least one name.
+fn visible_matches(names: &[String], selected: Option<usize>, room: u16) -> (usize, usize) {
+    let fitting_from = |start: usize| {
+        let mut used = 0;
+        let mut end = start;
+        for name in &names[start..] {
+            let separator = if end > start {
+                text_width(MATCH_SEPARATOR)
+            } else {
+                0
+            };
+            let width = separator + text_width(name);
+            let some_hidden = start > 0 || end + 1 < names.len();
+            let reserve = if some_hidden { MORE_MATCHES_WIDTH } else { 0 };
+            if end > start && used + width + reserve > room {
+                break;
+            }
+            used += width;
+            end += 1;
+        }
+        end
+    };
+    let end = fitting_from(0);
+    match selected {
+        Some(index) if index >= end => (index, fitting_from(index)),
+        _ => (0, end),
+    }
 }
 
 /// Writes a text field; the focused one gets the cursor, an empty one shows a placeholder.
@@ -331,5 +406,33 @@ fn write_field(
             position: Position::new(x, row.y()),
             style: SetCursorStyle::SteadyBar,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder_names(count: usize) -> Vec<String> {
+        (0..count).map(|index| format!("folder-{index}")).collect()
+    }
+
+    #[test]
+    fn folder_matches_that_fit_are_all_shown() {
+        let names = folder_names(3);
+        assert_eq!(visible_matches(&names, None, 200), (0, 3));
+        assert_eq!(visible_matches(&names, Some(2), 200), (0, 3));
+    }
+
+    #[test]
+    fn the_selected_folder_match_always_stays_visible() {
+        // Each name is 8 columns, 10 with its separator; 6 more are kept for "+N".
+        let names = folder_names(10);
+        assert_eq!(visible_matches(&names, None, 34), (0, 3));
+        assert_eq!(visible_matches(&names, Some(1), 34), (0, 3));
+        assert_eq!(visible_matches(&names, Some(5), 34), (5, 8));
+        assert_eq!(visible_matches(&names, Some(9), 34), (9, 10));
+        // With no room at all, the selected one is still drawn.
+        assert_eq!(visible_matches(&names, Some(4), 0), (4, 5));
     }
 }

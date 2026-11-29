@@ -1,4 +1,5 @@
 use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
 
@@ -25,7 +26,7 @@ impl EventListener for PtyEventProxy {
     fn send_event(&self, event: Event) {
         let id = self.session_id;
         let app_event = match event {
-            Event::Wakeup => AppEvent::Redraw,
+            Event::Wakeup => AppEvent::Redraw(id, Instant::now()),
             Event::PtyWrite(text) => AppEvent::PtyWrite(id, text.into_bytes()),
             Event::ColorRequest(index, formatter) => AppEvent::ColorRequest(id, index, formatter),
             Event::TextAreaSizeRequest(formatter) => AppEvent::TextAreaSizeRequest(id, formatter),

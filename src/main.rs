@@ -2,9 +2,11 @@ mod agent_status;
 mod app;
 mod app_event;
 mod claude_hooks;
+mod frame_writer;
 mod host_colors;
 mod host_terminal;
 mod input_encoding;
+mod latency_log;
 mod logging;
 mod paths;
 mod prompt;
@@ -28,16 +30,18 @@ use ratatui::layout::Rect;
 
 use crate::app::{App, ClaudeLaunch};
 use crate::app_event::AppEvent;
+use crate::frame_writer::{FIRST_FRAME, FrameSender, FrameWriter};
 use crate::logging::log;
 
 /// Redraws are capped at ~120 per second; bursts of output merge into one frame.
+/// A new frame also waits until the host has taken the previous one.
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 /// How often an idle screen is redrawn, so elapsed-time labels stay current.
 const CLOCK_TICK: Duration = Duration::from_secs(1);
 /// Upper bound on events handled between two frames, so a flood of output can't starve drawing.
 const MAX_EVENTS_PER_FRAME: usize = 2048;
 
-type HostTerminal = Terminal<CrosstermBackend<std::io::Stdout>>;
+type HostTerminal = Terminal<CrosstermBackend<FrameWriter>>;
 
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("hook") {
@@ -57,6 +61,7 @@ fn main() -> ExitCode {
 fn run(launched_at: Instant) -> Result<()> {
     logging::init()?;
     log("starting");
+    log(latency_log::thresholds_line());
     let cwd = std::env::current_dir().context("reading the current directory")?;
 
     host_terminal::install_panic_hook();
@@ -74,9 +79,10 @@ fn run_ui(
     host: host_colors::HostTerminalInfo,
     cwd: &std::path::Path,
 ) -> Result<()> {
-    let mut terminal =
-        Terminal::new(CrosstermBackend::new(stdout())).context("starting ratatui")?;
     let (app_events, events) = mpsc::channel();
+    let (frame_writer, mut frame_sender) = frame_writer::start(stdout(), app_events.clone())?;
+    let mut terminal =
+        Terminal::new(CrosstermBackend::new(frame_writer)).context("starting ratatui")?;
     spawn_input_thread(app_events.clone());
     let hook_server = claude_hooks::start_hook_server(app_events.clone())?;
     let dispatcher_exe = std::env::current_exe()
@@ -94,8 +100,16 @@ fn run_ui(
         Rect::new(0, 0, size.width, size.height),
         cwd,
     );
-    let result = run_event_loop(&mut terminal, &mut app, events, launched_at);
+    let result = run_event_loop(
+        &mut terminal,
+        &mut frame_sender,
+        &mut app,
+        events,
+        launched_at,
+    );
     app.shutdown();
+    // The host terminal is restored after this returns, so every frame must be out first.
+    frame_sender.finish();
     result?;
     match app.fatal_error.take() {
         Some(message) => bail!(message),
@@ -107,7 +121,7 @@ fn spawn_input_thread(app_events: Sender<AppEvent>) {
     std::thread::spawn(move || {
         loop {
             let event = match crossterm::event::read() {
-                Ok(input) => AppEvent::Input(input),
+                Ok(input) => AppEvent::Input(input, Instant::now()),
                 Err(error) => {
                     let _ = app_events.send(AppEvent::InputFailed(error.to_string()));
                     return;
@@ -122,17 +136,22 @@ fn spawn_input_thread(app_events: Sender<AppEvent>) {
 
 fn run_event_loop(
     terminal: &mut HostTerminal,
+    frame_sender: &mut FrameSender,
     app: &mut App,
     events: Receiver<AppEvent>,
     launched_at: Instant,
 ) -> Result<()> {
     let mut needs_draw = true;
     let mut last_draw: Option<Instant> = None;
+    // While the frame writer is still sending a frame, the next one waits.
+    let mut frame_in_flight = false;
     let mut cursor_style = None;
 
     while !app.should_quit {
-        let frame_due = last_draw.is_none_or(|drawn| drawn.elapsed() >= FRAME_INTERVAL);
+        let frame_due =
+            !frame_in_flight && last_draw.is_none_or(|drawn| drawn.elapsed() >= FRAME_INTERVAL);
         if needs_draw && frame_due {
+            let render_started = Instant::now();
             let mut cursor = None;
             terminal
                 .draw(|frame| cursor = app.draw(frame))
@@ -144,27 +163,37 @@ fn run_event_loop(
                     .context("setting the cursor shape")?;
                 cursor_style = Some(placement.style);
             }
-            if last_draw.is_none() {
-                log(format!(
-                    "first frame drawn {} ms after launch",
-                    launched_at.elapsed().as_millis()
-                ));
-            }
+            let frame = frame_sender.send_frame()?;
+            app.frame_rendered(frame, render_started.elapsed());
+            frame_in_flight = true;
             last_draw = Some(Instant::now());
             needs_draw = false;
         }
 
-        let wait = match (needs_draw, last_draw) {
+        let wait = match (needs_draw && !frame_in_flight, last_draw) {
             (true, Some(drawn)) => FRAME_INTERVAL.saturating_sub(drawn.elapsed()),
+            // Otherwise the next event wakes the loop: a key, output, or the frame being written.
             _ => CLOCK_TICK,
         };
         match events.recv_timeout(wait) {
-            Ok(event) => {
-                app.handle(event);
-                for event in events.try_iter().take(MAX_EVENTS_PER_FRAME) {
+            Ok(first) => {
+                let batch =
+                    std::iter::once(first).chain(events.try_iter().take(MAX_EVENTS_PER_FRAME));
+                for event in batch {
+                    match &event {
+                        AppEvent::FrameWritten(written) => {
+                            frame_in_flight = false;
+                            if written.frame == FIRST_FRAME {
+                                log(format!(
+                                    "first frame drawn {} ms after launch",
+                                    launched_at.elapsed().as_millis()
+                                ));
+                            }
+                        }
+                        _ => needs_draw = true,
+                    }
                     app.handle(event);
                 }
-                needs_draw = true;
             }
             // Nothing happened for a while: redraw anyway so "up 42m" style clocks move.
             Err(RecvTimeoutError::Timeout) => needs_draw = true,

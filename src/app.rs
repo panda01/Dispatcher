@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -20,10 +20,11 @@ use crate::app_event::{AppEvent, SessionId};
 use crate::claude_hooks::{SESSION_VAR, SOCKET_VAR};
 use crate::host_colors::HostTerminalInfo;
 use crate::input_encoding::{WheelDirection, encode_key, encode_paste, encode_wheel_report};
+use crate::latency_log::{LatencyLog, Typed};
 use crate::logging::log;
 use crate::paths::{display_path, resolve_directory};
 use crate::prompt::{
-    AgentField, ConfirmAction, Confirmation, LinkChoice, LinkTerminalForm, NewAgentForm,
+    ConfirmAction, Confirmation, LinkChoice, LinkTerminalForm, NewAgentForm, NewAgentStep,
     NewTerminalForm, Prompt, PromptKind, PromptOutcome, TerminalField, TextField,
 };
 use crate::pty_session::{PaneSize, PtySession, stop_children};
@@ -127,6 +128,8 @@ pub struct App {
     log_keys: bool,
     /// `DISPATCHER_LOG_HOOKS=1` logs hook payloads (in the hook server) and window titles.
     log_hooks: bool,
+    /// Follows every key to the screen and logs the slow ones.
+    latency: LatencyLog,
     pub should_quit: bool,
     pub fatal_error: Option<String>,
 }
@@ -160,19 +163,33 @@ impl App {
             pane_regions: Vec::new(),
             log_keys: std::env::var("DISPATCHER_LOG_KEYS").is_ok_and(|value| value == "1"),
             log_hooks: std::env::var("DISPATCHER_LOG_HOOKS").is_ok_and(|value| value == "1"),
+            latency: LatencyLog::default(),
             should_quit: false,
             fatal_error: None,
         }
     }
 
     pub fn handle(&mut self, event: AppEvent) {
+        if let Some(report) = self.latency.report_finished_second(Instant::now()) {
+            log(report);
+        }
         match event {
-            AppEvent::Input(input) => self.handle_input(input),
+            AppEvent::Input(input, read_at) => {
+                let handled_at = Instant::now();
+                let typed = self.handle_input(input);
+                self.latency
+                    .input(read_at, handled_at, handled_at.elapsed(), typed);
+            }
             AppEvent::InputFailed(message) => {
                 self.fatal_error = Some(format!("reading the keyboard failed: {message}"));
                 self.should_quit = true;
             }
-            AppEvent::Redraw => {}
+            AppEvent::Redraw(session, output_at) => self.latency.program_output(session, output_at),
+            AppEvent::FrameWritten(written) => self.latency.frame_written(written),
+            AppEvent::OutputFailed(message) => {
+                self.fatal_error = Some(format!("writing to the terminal failed: {message}"));
+                self.should_quit = true;
+            }
             AppEvent::PtyWrite(session, bytes) => {
                 if let Some(process) = self.process_for_session(session) {
                     process.pty.write(bytes);
@@ -181,7 +198,7 @@ impl App {
             AppEvent::ColorRequest(session, index, format_reply) => {
                 let host = self.host;
                 if let Some(process) = self.process_for_session(session) {
-                    let program_color = process.pty.term().lock().colors()[index];
+                    let program_color = process.pty.lock_screen().colors()[index];
                     let color = program_color.unwrap_or_else(|| host.color_for_index(index));
                     process.pty.write(format_reply(color).into_bytes());
                 }
@@ -215,16 +232,22 @@ impl App {
                     activity.apply_title(&title);
                 }
             }
-            AppEvent::ClaudeHook(session, event) => {
+            AppEvent::ClaudeHook(session, event, sent_at) => {
+                self.latency.hook();
                 // Hooks from a process that has since been replaced or closed are ignored.
                 if let Some(activity) = self
                     .item_for_session(session)
                     .and_then(|agent| self.activities.get_mut(&agent))
                 {
-                    activity.apply(&event);
+                    activity.apply(&event, sent_at);
                 }
             }
         }
+    }
+
+    /// Frame `frame` was rendered in `rendering` and handed to the frame writer.
+    pub fn frame_rendered(&mut self, frame: u64, rendering: Duration) {
+        self.latency.frame_rendered(frame, rendering);
     }
 
     pub fn draw(&mut self, frame: &mut Frame) -> Option<CursorPlacement> {
@@ -386,22 +409,26 @@ impl App {
 
     // ---- input -------------------------------------------------------------
 
-    fn handle_input(&mut self, input: Event) {
+    /// Where the key press or paste went; `None` for other input.
+    fn handle_input(&mut self, input: Event) -> Option<Typed> {
         match input {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
-            Event::Key(_) => {}
-            Event::Paste(text) => self.handle_paste(&text),
-            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Key(key) if key.kind != KeyEventKind::Release => Some(self.handle_key(key)),
+            Event::Paste(text) => Some(self.handle_paste(&text)),
+            Event::Mouse(mouse) => {
+                self.handle_mouse(mouse);
+                None
+            }
             Event::Resize(columns, lines) => {
                 self.screen = Rect::new(0, 0, columns, lines);
                 self.cell_pixels = host_cell_pixels().unwrap_or(FALLBACK_CELL_PIXELS);
                 self.sync_pane_sizes();
+                None
             }
-            Event::FocusGained | Event::FocusLost => {}
+            Event::Key(_) | Event::FocusGained | Event::FocusLost => None,
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent) {
+    fn handle_key(&mut self, key: KeyEvent) -> Typed {
         if self.log_keys {
             log(format!(
                 "key {:?} modifiers {:?} kind {:?}",
@@ -411,14 +438,17 @@ impl App {
         self.notice = None;
         if self.prompt.is_some() {
             self.handle_prompt_key(&key);
-            return;
+            return Typed::Ui;
         }
         if let Some(command) = self.shortcut_command(&key) {
             self.run(command);
-            return;
+            return Typed::Ui;
         }
         match self.view {
-            View::Overview => self.handle_overview_key(&key),
+            View::Overview => {
+                self.handle_overview_key(&key);
+                Typed::Ui
+            }
             View::Agent { .. } | View::Terminal { .. } => self.handle_pane_key(&key),
         }
     }
@@ -472,38 +502,48 @@ impl App {
         }
     }
 
-    fn handle_pane_key(&mut self, key: &KeyEvent) {
+    fn handle_pane_key(&mut self, key: &KeyEvent) -> Typed {
         let Some(item) = self.focused_item() else {
-            return;
+            return Typed::Ui;
         };
         if matches!(self.process_status(item), ProcessStatus::Exited { .. }) {
             if key.code == KeyCode::Enter {
                 self.run(Command::Restart(item));
             }
-            return;
+            return Typed::Ui;
         }
         let Some(process) = self.processes.get(&item) else {
-            return;
+            return Typed::Ui;
         };
-        if let Some(bytes) = encode_key(key, process.pty.mode()) {
-            process.pty.send_typed(bytes);
+        match encode_key(key, process.pty.mode()) {
+            Some(bytes) => {
+                process.pty.send_typed(bytes);
+                Typed::Program(process.pty.id)
+            }
+            None => Typed::Ui,
         }
     }
 
-    fn handle_paste(&mut self, text: &str) {
+    fn handle_paste(&mut self, text: &str) -> Typed {
         if let Some(prompt) = &mut self.prompt {
             prompt.paste(text);
-            return;
+            return Typed::Ui;
         }
         let Some(process) = self
             .focused_item()
             .and_then(|item| self.processes.get(&item))
         else {
-            return;
+            return Typed::Ui;
         };
         process
             .pty
             .send_typed(encode_paste(text, process.pty.mode()));
+        // An ended program gets nothing, so nothing will answer.
+        if process.pty.is_running() {
+            Typed::Program(process.pty.id)
+        } else {
+            Typed::Ui
+        }
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
@@ -755,11 +795,7 @@ impl App {
     }
 
     fn open_new_agent_prompt(&mut self) {
-        let form = NewAgentForm {
-            name: TextField::default(),
-            directory: TextField::with_text(&self.default_directory()),
-            focus: AgentField::Name,
-        };
+        let form = NewAgentForm::new(&self.default_directory(), &self.launch_dir);
         self.prompt = Some(Prompt::new(PromptKind::NewAgent(form)));
     }
 
@@ -923,22 +959,23 @@ impl App {
         }
     }
 
-    /// The name a new agent gets when its name field is left empty: its folder's
-    /// name, made unique. `None` while the directory field isn't an existing folder.
-    pub fn default_agent_name(&self, directory_input: &str) -> Option<String> {
-        let cwd = resolve_directory(directory_input, &self.launch_dir).ok()?;
-        Some(self.workspace.unique_agent_name(&directory_name(&cwd)))
+    /// The name a new agent in `cwd` gets when its name field is left empty: the
+    /// folder's name, made unique.
+    pub fn default_agent_name(&self, cwd: &Path) -> String {
+        self.workspace.unique_agent_name(&directory_name(cwd))
     }
 
     fn create_agent(&mut self, form: &NewAgentForm) -> Result<()> {
-        let cwd = resolve_directory(form.directory.text(), &self.launch_dir)?;
+        let NewAgentStep::Name { cwd } = &form.step else {
+            bail!("pick the agent's folder first");
+        };
         let typed_name = form.name.text().trim();
         let name = if typed_name.is_empty() {
-            directory_name(&cwd)
+            directory_name(cwd)
         } else {
             typed_name.to_string()
         };
-        let agent = self.workspace.add_agent(&name, &cwd);
+        let agent = self.workspace.add_agent(&name, cwd);
         if let Err(error) = self.start_process(agent) {
             self.workspace.remove_agent(agent);
             return Err(error);
@@ -1002,7 +1039,7 @@ impl App {
         let session = self.next_session_id + 1;
         let spec = self.spawn_spec_for(item, session)?;
         let size = self.pane_size_for(item);
-        log(format!("starting {}", spec.describe()));
+        log(format!("starting session {session}: {}", spec.describe()));
         let pty = PtySession::spawn(session, &spec, size, self.app_events.clone())?;
         self.next_session_id = session;
         // Replacing an old process drops it, which stops it in the background.

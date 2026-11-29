@@ -18,24 +18,78 @@ pub fn resolve_directory(input: &str, base: &Path) -> Result<PathBuf> {
     if input.is_empty() {
         bail!("a directory is required");
     }
-    let expanded = match input.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            home_dir()?.join(rest.trim_start_matches('/'))
-        }
-        _ => PathBuf::from(input),
-    };
-    let absolute = if expanded.is_absolute() {
-        expanded
-    } else {
-        base.join(expanded)
-    };
-    let directory = absolute
+    let directory = expand_input(input, base)?
         .canonicalize()
         .map_err(|_| anyhow::anyhow!("no such directory: {input}"))?;
     if !directory.is_dir() {
         bail!("not a directory: {input}");
     }
     Ok(directory)
+}
+
+/// A typed path made absolute: a leading `~` becomes the home directory and a
+/// relative path is taken from `base`.
+fn expand_input(input: &str, base: &Path) -> Result<PathBuf> {
+    let expanded = match input.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            home_dir()?.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(input),
+    };
+    Ok(if expanded.is_absolute() {
+        expanded
+    } else {
+        base.join(expanded)
+    })
+}
+
+/// What Tab can complete a typed folder path to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderMatches {
+    /// The typed text up to and including its last `/`, exactly as typed.
+    pub parent: String,
+    /// Sorted names of the folders in `parent` that start with the rest of the text.
+    pub names: Vec<String>,
+}
+
+/// The folders the last part of `input` could be completed to. Hidden folders
+/// only match when that part starts with `.`; symlinks to folders count.
+/// An unreadable parent gives no names.
+pub fn matching_folders(input: &str, base: &Path) -> FolderMatches {
+    let split_at = input.rfind('/').map_or(0, |index| index + 1);
+    let (parent, partial) = input.split_at(split_at);
+    let names = expand_input(parent, base)
+        .ok()
+        .and_then(|directory| std::fs::read_dir(directory).ok())
+        .map(|entries| {
+            // Names first: checking whether an entry is a folder can cost a
+            // filesystem call, and this runs on the thread that handles keys.
+            let mut names: Vec<String> = entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry)))
+                .filter(|(name, _)| name.starts_with(partial))
+                .filter(|(name, _)| partial.starts_with('.') || !name.starts_with('.'))
+                .filter(|(_, entry)| is_folder(entry))
+                .map(|(name, _)| name)
+                .collect();
+            names.sort();
+            names
+        })
+        .unwrap_or_default();
+    FolderMatches {
+        parent: parent.to_string(),
+        names,
+    }
+}
+
+/// Uses the type the directory listing already gives, so only a symlink costs
+/// a filesystem call (to see whether it points at a folder).
+fn is_folder(entry: &std::fs::DirEntry) -> bool {
+    match entry.file_type() {
+        Ok(kind) if kind.is_symlink() => entry.path().is_dir(),
+        Ok(kind) => kind.is_dir(),
+        Err(_) => false,
+    }
 }
 
 /// A path as people write it: the home directory shown as `~`.
@@ -50,8 +104,52 @@ pub fn display_path(path: &Path) -> String {
     }
 }
 
+/// Throwaway folder trees for tests that complete or check typed folders.
+#[cfg(test)]
+pub mod test_tree {
+    use std::path::{Path, PathBuf};
+
+    /// A folder tree under the system temp dir, removed when dropped.
+    pub struct TempTree {
+        root: PathBuf,
+    }
+
+    impl TempTree {
+        /// `name` must be unique per test, since tests run in parallel.
+        pub fn new(name: &str, folders: &[&str], files: &[&str]) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("dispatcher-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            for folder in folders {
+                std::fs::create_dir_all(root.join(folder)).unwrap();
+            }
+            for file in files {
+                std::fs::write(root.join(file), "").unwrap();
+            }
+            std::fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        pub fn root(&self) -> &Path {
+            &self.root
+        }
+
+        /// The root as typed text, ending in `/`.
+        pub fn typed_root(&self) -> String {
+            format!("{}/", self.root.display())
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_tree::TempTree;
     use super::*;
 
     #[test]
@@ -81,5 +179,56 @@ mod tests {
         assert_eq!(display_path(&home.join("code/web")), "~/code/web");
         assert_eq!(display_path(&home), "~");
         assert_eq!(display_path(Path::new("/tmp")), "/tmp");
+    }
+
+    fn names(matches: &FolderMatches) -> Vec<&str> {
+        matches.names.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn tab_matches_only_folders_that_start_with_the_typed_name() {
+        let tree = TempTree::new(
+            "matches",
+            &["alpha", "alphabet", "beta", ".hidden"],
+            &["alpha-file.txt"],
+        );
+        std::os::unix::fs::symlink(tree.root().join("beta"), tree.root().join("beta-link"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            tree.root().join("alpha-file.txt"),
+            tree.root().join("alpha-file-link"),
+        )
+        .unwrap();
+        let root = tree.typed_root();
+        let matches = matching_folders(&format!("{root}al"), Path::new("/"));
+        assert_eq!(matches.parent, root);
+        assert_eq!(names(&matches), ["alpha", "alphabet"]);
+        let matches = matching_folders(&format!("{root}b"), Path::new("/"));
+        assert_eq!(names(&matches), ["beta", "beta-link"]);
+        let matches = matching_folders(&root, Path::new("/"));
+        assert_eq!(names(&matches), ["alpha", "alphabet", "beta", "beta-link"]);
+        let matches = matching_folders(&format!("{root}."), Path::new("/"));
+        assert_eq!(names(&matches), [".hidden"]);
+        assert!(
+            matching_folders(&format!("{root}zzz"), Path::new("/"))
+                .names
+                .is_empty()
+        );
+        let missing = matching_folders(&format!("{root}nope/a"), Path::new("/"));
+        assert_eq!(missing.parent, format!("{root}nope/"));
+        assert!(missing.names.is_empty());
+    }
+
+    #[test]
+    fn tab_keeps_relative_and_home_paths_as_typed() {
+        let tree = TempTree::new("relative", &["alpha", "alpine", "beta"], &[]);
+        let matches = matching_folders("al", tree.root());
+        assert_eq!(matches.parent, "");
+        assert_eq!(names(&matches), ["alpha", "alpine"]);
+        let home = home_dir().unwrap();
+        let matches = matching_folders("~/", Path::new("/"));
+        assert_eq!(matches.parent, "~/");
+        assert!(!matches.names.is_empty());
+        assert!(matches.names.iter().all(|name| home.join(name).is_dir()));
     }
 }

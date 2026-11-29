@@ -207,7 +207,7 @@ fn draw_process(
         RowWriter::new(buf, area).text(" not running · ⌃⇧W close", theme::muted());
         return;
     };
-    let cursor = render_terminal(&process.pty.term().lock(), area, buf);
+    let cursor = render_terminal(&process.pty.lock_screen(), area, buf);
     match process.pty.exit {
         Some(code) => {
             if area.height > 0 {
@@ -232,7 +232,7 @@ fn draw_process(
 /// its rows don't line up with the program's screen.
 fn draw_process_tail(app: &App, item: ItemId, area: Rect, buf: &mut Buffer) {
     if let Some(process) = app.processes.get(&item) {
-        render_terminal_tail(&process.pty.term().lock(), area, buf);
+        render_terminal_tail(&process.pty.lock_screen(), area, buf);
     }
 }
 

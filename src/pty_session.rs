@@ -1,5 +1,6 @@
 //! One child process in a PTY, emulated by alacritty_terminal.
 
+use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
@@ -16,6 +17,7 @@ use alacritty_terminal::{Term, tty};
 use anyhow::{Context, Result};
 
 use crate::app_event::{AppEvent, SessionId};
+use crate::latency_log::SLOW_SCREEN_LOCK;
 use crate::logging::log;
 use crate::pty_events::PtyEventProxy;
 use crate::spawn_spec::SpawnSpec;
@@ -176,8 +178,20 @@ impl PtySession {
         })
     }
 
-    pub fn term(&self) -> &Arc<FairMutex<EmulatedTerminal>> {
-        &self.term
+    /// The program's emulated screen. Waits while the PTY reader is parsing a
+    /// batch of output; a wait long enough to be felt is logged.
+    pub fn lock_screen(&self) -> impl DerefMut<Target = EmulatedTerminal> + '_ {
+        let started = Instant::now();
+        let screen = self.term.lock();
+        let waited = started.elapsed();
+        if waited > SLOW_SCREEN_LOCK {
+            log(format!(
+                "waited {} ms for session {}'s screen while its output was being read",
+                waited.as_millis(),
+                self.id
+            ));
+        }
+        screen
     }
 
     pub fn size(&self) -> PaneSize {
@@ -185,7 +199,7 @@ impl PtySession {
     }
 
     pub fn mode(&self) -> TermMode {
-        *self.term.lock().mode()
+        *self.lock_screen().mode()
     }
 
     pub fn is_running(&self) -> bool {
@@ -212,17 +226,17 @@ impl PtySession {
             return;
         }
         self.size = size;
-        self.term.lock().resize(size.term_size());
+        self.lock_screen().resize(size.term_size());
         let _ = self.pty_loop.send(Msg::Resize(size.window_size()));
     }
 
     pub fn scroll_view(&self, scroll: Scroll) {
-        self.term.lock().scroll_display(scroll);
+        self.lock_screen().scroll_display(scroll);
     }
 
     /// How many lines the view sits above the live screen (0 when it shows live output).
     pub fn scrollback_offset(&self) -> usize {
-        self.term.lock().grid().display_offset()
+        self.lock_screen().grid().display_offset()
     }
 
     /// Hands over the child so the caller can stop it (see [`stop_children`]).

@@ -52,6 +52,8 @@ pub struct AgentActivity {
     /// The question claude ended its last reply with ("Should I add the entry now?").
     /// Shown as a follow-up tag. Claude isn't blocked, so it never counts as waiting.
     pub follow_up: Option<String>,
+    /// When the report behind the current status was sent.
+    status_sent_at: Option<Instant>,
 }
 
 impl AgentActivity {
@@ -61,15 +63,23 @@ impl AgentActivity {
             since: Instant::now(),
             attention: None,
             follow_up: None,
+            status_sent_at: None,
         }
     }
 
-    /// Applies a hook event. `since` only moves when the status actually changes,
+    /// Applies a hook event that claude sent at `sent_at`. Reports can arrive out
+    /// of order (a large one takes longer to read), so one sent before the
+    /// report behind the current status is outdated and ignored.
+    /// `since` only moves when the status actually changes,
     /// so "working · 6m" counts from the start of the work, not the latest tool call.
-    pub fn apply(&mut self, event: &HookEvent) {
+    pub fn apply(&mut self, event: &HookEvent, sent_at: Instant) {
         let Some((status, attention)) = transition(event) else {
             return;
         };
+        if self.status_sent_at.is_some_and(|latest| sent_at < latest) {
+            return;
+        }
+        self.status_sent_at = Some(sent_at);
         if status != self.status {
             self.since = Instant::now();
         }
@@ -216,7 +226,7 @@ mod tests {
     fn activity_after(events: &[&str]) -> AgentActivity {
         let mut activity = AgentActivity::starting();
         for payload in events {
-            activity.apply(&parse_hook_payload(payload).unwrap());
+            activity.apply(&parse_hook_payload(payload).unwrap(), Instant::now());
         }
         activity
     }
@@ -286,12 +296,15 @@ mod tests {
             activity.follow_up.as_deref(),
             Some("Should I add the entry now?")
         );
-        activity.apply(&HookEvent::UserPromptSubmit);
+        activity.apply(&HookEvent::UserPromptSubmit, Instant::now());
         assert_eq!(activity.status, AgentStatus::Working);
         assert_eq!(activity.follow_up, None);
-        activity.apply(&HookEvent::Stop {
-            last_message: "Entry added.".into(),
-        });
+        activity.apply(
+            &HookEvent::Stop {
+                last_message: "Entry added.".into(),
+            },
+            Instant::now(),
+        );
         assert_eq!(activity.status, AgentStatus::Done);
         assert_eq!(activity.follow_up, None);
     }
@@ -327,17 +340,33 @@ mod tests {
     #[test]
     fn status_time_only_resets_when_the_status_changes() {
         let mut activity = AgentActivity::starting();
-        activity.apply(&HookEvent::UserPromptSubmit);
+        activity.apply(&HookEvent::UserPromptSubmit, Instant::now());
         let started_working = activity.since;
         std::thread::sleep(std::time::Duration::from_millis(5));
-        activity.apply(&HookEvent::ToolUse);
+        activity.apply(&HookEvent::ToolUse, Instant::now());
         assert_eq!(activity.since, started_working);
+    }
+
+    #[test]
+    fn a_report_sent_before_the_current_status_is_outdated() {
+        let tool_finished_sent = Instant::now();
+        let permission_sent = tool_finished_sent + std::time::Duration::from_millis(1);
+        let mut activity = AgentActivity::starting();
+        let permission = parse_hook_payload(
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+        )
+        .unwrap();
+        activity.apply(&permission, permission_sent);
+        // Sent earlier, but a large report takes longer to read, so it arrives last.
+        activity.apply(&HookEvent::ToolUse, tool_finished_sent);
+        assert_eq!(activity.status, AgentStatus::NeedsInput);
+        assert_eq!(activity.attention.as_deref(), Some("Allow running `ls`?"));
     }
 
     #[test]
     fn an_idle_title_ends_an_interrupted_turn() {
         let mut activity = AgentActivity::starting();
-        activity.apply(&HookEvent::UserPromptSubmit);
+        activity.apply(&HookEvent::UserPromptSubmit, Instant::now());
         activity.apply_title("◐ gamma");
         assert_eq!(activity.status, AgentStatus::Working);
         activity.apply_title("✳ gamma");
@@ -347,15 +376,21 @@ mod tests {
     #[test]
     fn an_idle_title_does_not_hide_a_follow_up_or_a_finished_turn() {
         let mut activity = AgentActivity::starting();
-        activity.apply(&HookEvent::Stop {
-            last_message: "Should I continue?".into(),
-        });
+        activity.apply(
+            &HookEvent::Stop {
+                last_message: "Should I continue?".into(),
+            },
+            Instant::now(),
+        );
         activity.apply_title("✳ gamma");
         assert_eq!(activity.status, AgentStatus::Done);
         assert_eq!(activity.follow_up.as_deref(), Some("Should I continue?"));
-        activity.apply(&HookEvent::Stop {
-            last_message: "Done.".into(),
-        });
+        activity.apply(
+            &HookEvent::Stop {
+                last_message: "Done.".into(),
+            },
+            Instant::now(),
+        );
         activity.apply_title("✳ gamma");
         assert_eq!(activity.status, AgentStatus::Done);
     }

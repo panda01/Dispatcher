@@ -43,6 +43,14 @@ What's done and what's left. Details and reasons for each change are in `AI_JOUR
 - [x] **Follow-up tag** (2026-11-27): a reply ending with a question shows `✓ DONE   ? follow-up` (and `?` in the tab and the overview). It doesn't count as waiting, so the badge, the alert banner and ⌃⇧N are only for agents that are actually blocked.
 - [x] **Overview selection** is clearly visible on your iTerm2 theme.
 - [x] **New-agent name placeholder** shows the real name it will get.
+- [x] **New agent asks for the folder first, with Tab completion** (2026-11-28): zsh-style. One match is filled in with `/`; several fill their shared prefix and are listed, and Tab/Shift+Tab cycle them. Enter checks the folder and moves on to the name, and Esc on the name goes back to the folder.
+- [x] **Slow typing investigated** (2026-11-28):
+  - **Always-on slow-input logging.** `slow second:` lines in `dispatcher.log` split each slow key into queued / handling / waiting for the program / drawing.
+  - **Frames are written to iTerm2 from their own thread.** A slow host no longer holds up keys.
+  - **Each hook report is read on its own thread.** One stalled hook no longer delays the others.
+- [x] **Two serious code-review findings fixed** (2026-11-29):
+  - out-of-order hook reports could leave an agent on the wrong status;
+  - Tab in a big folder froze the app.
 - [x] **Your `~/.zshrc`** skips the tmux picker inside dispatcher.
 - [x] **`git init` and first commits** (done by you).
 
@@ -120,11 +128,41 @@ If rich web panes inside dispatcher become important, that's the case for the de
 
   Middle ground: plain Ctrl for N, T and B, keep Ctrl+Shift+W for close.
 
+## Smaller code-review findings (2026-11-29, not fixed yet)
+- [ ] **Slow-key log:** any output from the program counts as a key's answer, so lag while claude streams can be missed. Count only a cursor move, or a change to the character under the cursor.
+- [ ] **`waited … for session N's screen` lines:** no once-a-second limit, and each is written while the lock is held. Fold them into the `slow second:` line.
+- [ ] **Frame writer:** after a crash, it can write one last frame onto your shell. It also starts each frame with an empty buffer.
+- [ ] **Hook listener:** dies for good if the system refuses a new thread.
+- [ ] **Log wording:** "got no output" repeats the session id once per key, and the key total includes keys that never showed up.
+- [ ] **Folder field:**
+  - a long path pushes the name field off the right edge;
+  - leading or trailing spaces break Tab but not Enter;
+  - `.` and `..` don't complete;
+  - the `+N` count hides the key hints at 1,000+ matches.
+- [ ] **Tests:**
+  - `TempTree::new` panics when given files but no folders;
+  - `tab_keeps_relative_and_home_paths_as_typed` fails when your home folder has only hidden folders.
+- [ ] **Esc interrupt vs. late hooks:** after Esc, a hook report sent before the interrupt but arriving after it can put the agent back on ◐ WORKING. `apply_title` should also move the status's sent-at stamp.
+- [ ] **Hook listener thread failure:** a failed thread start also restores your terminal while dispatcher keeps running, besides stopping hooks.
+- [ ] **Tab in the folder field:**
+  - says "no matching folders" for a folder it can't read; it should say why;
+  - always completes from the end of the text, wherever the cursor is.
+- [ ] **Slow-input log:**
+  - the last slow second before quitting is never written;
+  - a report only comes out when the next event arrives;
+  - keys sent to a program that then exits are reported as "got no output".
+
 ## Known limits (not scheduled)
 - Selecting text with the mouse needs Option-drag, because dispatcher captures the mouse.
 - The "? follow-up" tag is a heuristic: the reply's last line ends with `?`. Only permission prompts and question dialogs count as ▲ NEEDS INPUT.
 - Esc on a permission prompt probably leaves the agent on ▲ NEEDS INPUT (no hook fires, and `apply_title` only clears a working agent). Not yet confirmed or fixed.
 - Every new folder shows claude's "trust this folder?" dialog once, before status hooks run there.
+- **The typing lag in real use isn't reproduced yet.** The logs will show where the time goes next time it happens.
+- **Deferred from the 2026-11-28 typing work,** because the test runs showed no effect:
+  - typing and drawing still wait for a program's screen lock while its output is being read;
+  - every output event from a background session still wakes the main loop and redraws.
+
+  Revisit if `waited … for session N's screen` lines or a `queued` time show up in the log.
 
 ## Optional, for you
 - [ ] Add `export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"` to your shell profile to run `cargo` yourself. The second folder is where `cargo audit` is installed. Neither is in any of your shell profiles yet.

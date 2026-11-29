@@ -9,13 +9,14 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::json;
 
 use crate::agent_status::parse_hook_payload;
 use crate::app_event::{AppEvent, SessionId};
+use crate::latency_log::SLOW_HOOK;
 use crate::logging::log;
 
 /// Set on every claude process; hook commands inherit them.
@@ -74,7 +75,16 @@ pub fn start_hook_server(app_events: Sender<AppEvent>) -> Result<HookServer> {
     std::thread::spawn(move || {
         for connection in listener.incoming() {
             match connection {
-                Ok(stream) => receive_report(stream, &app_events, log_payloads),
+                // Each report on its own thread: one slow or stalled hook must not
+                // hold up the others (claude waits for every hook it runs). The
+                // threads can finish out of order; `connected_at` keeps the order.
+                Ok(stream) => {
+                    let connected_at = Instant::now();
+                    let app_events = app_events.clone();
+                    std::thread::spawn(move || {
+                        receive_report(stream, connected_at, &app_events, log_payloads)
+                    });
+                }
                 Err(error) => log(format!("hook connection failed: {error}")),
             }
         }
@@ -111,11 +121,19 @@ fn remove_sockets_of_dead_dispatchers() {
 }
 
 /// One connection = one hook call: the session id on the first line, then the hook's JSON.
-fn receive_report(mut stream: UnixStream, app_events: &Sender<AppEvent>, log_payloads: bool) {
+fn receive_report(
+    mut stream: UnixStream,
+    connected_at: Instant,
+    app_events: &Sender<AppEvent>,
+    log_payloads: bool,
+) {
     let _ = stream.set_read_timeout(Some(CONNECTION_READ_TIMEOUT));
     let mut message = String::new();
     if let Err(error) = stream.read_to_string(&mut message) {
-        log(format!("reading a hook report failed: {error}"));
+        log(format!(
+            "reading a hook report failed after {} ms: {error}",
+            connected_at.elapsed().as_millis()
+        ));
         return;
     }
     let Some((session_line, payload)) = message.split_once('\n') else {
@@ -128,12 +146,20 @@ fn receive_report(mut stream: UnixStream, app_events: &Sender<AppEvent>, log_pay
         ));
         return;
     };
+    let reading = connected_at.elapsed();
+    if reading > SLOW_HOOK {
+        log(format!(
+            "hook from session {session} took {} ms to arrive ({} KB)",
+            reading.as_millis(),
+            message.len() / 1024
+        ));
+    }
     if log_payloads {
         log(format!("hook from session {session}: {}", payload.trim()));
     }
     match parse_hook_payload(payload) {
         Ok(event) => {
-            let _ = app_events.send(AppEvent::ClaudeHook(session, event));
+            let _ = app_events.send(AppEvent::ClaudeHook(session, event, connected_at));
         }
         Err(error) => log(format!(
             "unreadable hook payload from session {session}: {error}"
@@ -159,21 +185,35 @@ fn forward_hook_to_app() -> Result<()> {
     })?;
     let session =
         std::env::var(SESSION_VAR).with_context(|| format!("{SESSION_VAR} is not set"))?;
-    let mut payload = String::new();
-    std::io::stdin()
-        .read_to_string(&mut payload)
-        .context("reading the hook payload from stdin")?;
-    let mut stream = UnixStream::connect(&socket)
+    forward_report(&socket, &session, std::io::stdin())
+}
+
+/// Connects before reading the payload: dispatcher orders reports by when they
+/// connect, and reading a large payload first would make it look sent later.
+fn forward_report(socket: &str, session: &str, mut payload: impl Read) -> Result<()> {
+    let mut stream = UnixStream::connect(socket)
         .with_context(|| format!("dispatcher isn't listening on {socket}"))?;
     stream
-        .write_all(format!("{session}\n{payload}").as_bytes())
+        .write_all(format!("{session}\n").as_bytes())
         .context("sending the hook to dispatcher")?;
+    std::io::copy(&mut payload, &mut stream).context("sending the hook to dispatcher")?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_status::HookEvent;
+
+    /// Every hook server in one test process gets the same socket path (it's
+    /// named after the process id), so tests that start one take turns.
+    static HOOK_SERVER_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn wait_for_hook_server_turn() -> std::sync::MutexGuard<'static, ()> {
+        HOOK_SERVER_TURN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn settings_register_one_quoted_command_per_event() {
@@ -187,6 +227,71 @@ mod tests {
         assert_eq!(stop["command"], "'/opt/my apps/dispatcher' hook");
         assert_eq!(stop["timeout"], 5);
         assert!(hooks["PreToolUse"][0].get("matcher").is_none());
+    }
+
+    #[test]
+    fn a_stalled_hook_connection_does_not_hold_up_other_reports() {
+        let _turn = wait_for_hook_server_turn();
+        let (app_events, events) = std::sync::mpsc::channel();
+        let server = start_hook_server(app_events).unwrap();
+        // Connects and never sends anything, like a hook that hangs.
+        let _stalled = UnixStream::connect(&server.socket_path).unwrap();
+        let mut report = UnixStream::connect(&server.socket_path).unwrap();
+        report
+            .write_all(b"3\n{\"hook_event_name\":\"SessionStart\"}")
+            .unwrap();
+        drop(report);
+        match events.recv_timeout(Duration::from_millis(500)) {
+            Ok(AppEvent::ClaudeHook(3, HookEvent::SessionStart, _)) => {}
+            _ => panic!("the report was held up behind the stalled connection"),
+        }
+    }
+
+    #[test]
+    fn reports_keep_the_order_their_hooks_started_in() {
+        /// A payload claude is still writing to the hook's stdin.
+        struct SlowPayload(&'static [u8]);
+        impl Read for SlowPayload {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                let length = self.0.len().min(buffer.len());
+                buffer[..length].copy_from_slice(&self.0[..length]);
+                self.0 = &self.0[length..];
+                Ok(length)
+            }
+        }
+        fn next_report(events: &std::sync::mpsc::Receiver<AppEvent>) -> (HookEvent, Instant) {
+            match events.recv_timeout(Duration::from_secs(1)) {
+                Ok(AppEvent::ClaudeHook(_, event, sent_at)) => (event, sent_at),
+                _ => panic!("expected a hook report"),
+            }
+        }
+        let _turn = wait_for_hook_server_turn();
+        let (app_events, events) = std::sync::mpsc::channel();
+        let server = start_hook_server(app_events).unwrap();
+        let socket = server.socket_path.to_string_lossy().into_owned();
+        let started_first = {
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                let payload = SlowPayload(br#"{"hook_event_name":"PostToolUse"}"#);
+                forward_report(&socket, "3", payload)
+            })
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        forward_report(&socket, "3", &br#"{"hook_event_name":"Stop"}"#[..]).unwrap();
+        started_first.join().unwrap().unwrap();
+
+        let (arrived_first, started_second_at) = next_report(&events);
+        let (arrived_last, started_first_at) = next_report(&events);
+        assert!(matches!(arrived_first, HookEvent::Stop { .. }));
+        assert_eq!(arrived_last, HookEvent::ToolUse);
+        assert!(
+            started_first_at < started_second_at,
+            "the report that arrived last was sent first"
+        );
     }
 
     #[test]

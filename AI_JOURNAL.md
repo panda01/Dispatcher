@@ -4,6 +4,228 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-11-29 11:51 EST: Hook order, part two: `dispatcher hook` connects before reading the report
+
+**Request.** Your new review hook (a Stop hook in `~/.claude/settings.json`) ran `/code-review` on the work below. It found one serious problem, and the hook says to fix serious findings, check them, and list the rest.
+
+**Problem.** The 10:49 fix stamps each hook report when dispatcher accepts its connection. But `dispatcher hook` read claude's whole report from stdin before connecting. A large report (a 2 MB tool result) therefore still connected, and got stamped, after a small one claude sent later. The agent could still show ◐ WORKING while claude waited for permission. The 10:49 repro script connected before sending its report, which the real client never does, so it missed this.
+
+**Fix** (`src/claude_hooks.rs`). The client connects first, then streams the report from stdin into the socket (`forward_report`). A stamp now reflects when the hook started, whatever the report's size. The protocol is unchanged: the session id on the first line, then the JSON.
+
+**Verified end to end** through the real client, with a script in the session scratchpad (`repro/hookorder_client.py`):
+- It starts a `dispatcher hook` whose 2 MB report arrives on stdin over 300 ms, the way claude writes it, and 50 ms later a second one with a permission request.
+- Before the fix: ◐ WORKING. After: ▲ NEEDS INPUT, three runs out of three.
+- A short real claude turn still went ◐ WORKING → ✓ DONE.
+- With no dispatcher listening, `dispatcher hook` still fails loudly: `dispatcher isn't listening on …`, exit 1.
+
+**Test.** `reports_keep_the_order_their_hooks_started_in` replaces `reports_carry_the_order_they_were_sent_in`. It sends both reports through `forward_report`, the first one with a payload that arrives slowly. It fails when the old read-then-connect order is put back, and passes with the fix. All CI steps are clean: fmt, clippy, the release build, 86 tests (five runs in a row) and `cargo audit`.
+
+---
+
+## 2026-11-29 10:49 EST: Two serious code-review findings fixed: hook order and the Tab freeze
+
+**Request.** A `/code-review` of the uncommitted work found two serious problems, and you asked for both to be fixed. Its smaller findings are not fixed yet.
+
+**1. Hook reports could be applied out of order** (`src/claude_hooks.rs`, `src/agent_status.rs`, `src/app_event.rs`, `src/app.rs`).
+- **Cause.** Since 2026-11-28 each hook report is read on its own thread, so a stalled hook can't hold up the others. A large report takes longer to read and parse than a small one sent after it. An agent's status keeps the last report it applied, so the older report could win. Example: claude runs two tools at once, the small "needs permission" report lands before a large "tool finished" report, and the agent shows ◐ WORKING while claude is blocked.
+- **Fix.** The listener stamps each report with the moment its connection was accepted, in the order claude sent them. `AppEvent::ClaudeHook` carries that stamp. `AgentActivity::apply` ignores a report sent before the one behind the current status. Reports that don't change the status, such as reminder notifications, don't move the stamp. Stalled hooks still hold up nothing, and the hook protocol is unchanged.
+- **Verified end to end.** A script in the session scratchpad (`repro/hookorder.py`) opens a "tool finished" report with 2 MB of output and starts sending it. Then it sends a full permission request on a second connection, and finally finishes the first. Before the fix, the agent showed ◐ WORKING; after, ▲ NEEDS INPUT. A short real claude turn ("reply with just the word ok", the only tokens spent) still went ◐ WORKING → ✓ DONE.
+
+**2. Tab in the folder field could freeze the app in a big or slow folder** (`src/paths.rs`).
+- **Cause.** `matching_folders` asked the filesystem whether each entry was a folder, one call per entry, for every entry, before filtering by the typed name, on the thread that handles keys.
+- **Fix.** Entries are filtered by name first. Whether an entry is a folder comes from the directory listing itself (`DirEntry::file_type`). Only symlinks need an extra call, to see whether they point at a folder.
+- **Measured** with the slow-input log, in a test folder of 50,000 subfolders, with the folder already cached by the system: Tab took 111–117 ms to handle before, about 50 ms after. Listing a folder that size alone takes 26–50 ms, so the rest is the listing. A slow network mount would still cost one listing, but no longer one call per entry.
+
+**Tests:**
+- `a_report_sent_before_the_current_status_is_outdated` (agent_status).
+- `reports_carry_the_order_they_were_sent_in` (claude_hooks).
+- A symlink to a file doesn't complete as a folder (paths).
+- The two hook-server tests now take turns. Both bind the same socket path (named after the process id), and the first run of the new test failed when the other test's server removed it.
+
+All CI steps are clean: fmt, clippy `-D warnings`, the release build, 86 tests (ten runs in a row) and `cargo audit`.
+
+---
+
+## 2026-11-28 20:13 EST: Slow typing: measured, logged, and two blocking paths removed
+
+**Request.** "Sometimes typing in this app gets really slow, especially when writing in the agent." First find out why. If it can't be reproduced, add profile logs, and look up whether others hit this with these tools.
+
+**Your choices from the plan review:**
+- Reproduce first, on the unchanged code, and check in with the results.
+- Logging is always on, but only writes when something is slow.
+- No session should hold up another one or typing, since many agents and terminals will run at once.
+- After seeing the numbers: build the logging, frames written from their own thread (3c), and one thread per hook report (3e). Skipped for now: not waiting for busy screen locks (3a, 3b) and cheaper background sessions (3d). The numbers showed no effect from those.
+
+**Reproduction on the unchanged code.** Rig: test tmux `-L dtest`, 160×48, clean env, release build, a real claude agent; nothing was submitted, so no tokens were spent. A script in the session scratchpad sent one key at a time with `tmux send-keys` and polled `tmux capture-pane` until it showed. tmux itself adds about 10 ms. `sample` ran during each scenario. Times are keypress to screen, in ms:
+
+| Scenario | median | p90 | max |
+|---|---|---|---|
+| Idle agent | 33 | 38 | 40 |
+| ↳ claude directly in tmux, no dispatcher | 33 | 38 | 45 |
+| claude paused 1 s (`kill -STOP`) | 30 | 37 | 1017 |
+| Linked shell flooding (`seq` loop) | 12 | 18 | 21 |
+| Four background terminals flooding (dispatcher at ~390% CPU) | 13 | 18 | 21 |
+| Slow host (a relay capping output at 50 KB/s), idle | 31 | 36 | 41 |
+| **Slow host, saturated by a wide linked flood** | **131** | **136** | **137** |
+| ↳ the same flood with no cap (dispatcher sent ~380 KB/s) | 15 | 20 | 21 |
+
+Hooks normally arrived in 2 ms. With one hook connection held open and silent, the next agent's hook waited 1.8 s, the server's read timeout. A 2 MB report made `dispatcher hook` itself, and so claude, wait 1.8 s.
+
+**What that showed:**
+- **At idle, dispatcher adds nothing measurable.** claude in tmux with no dispatcher was just as fast. Both get faster (~12 ms) when the CPU is busy, so the idle ~33 ms comes from claude or macOS power saving.
+- **Floods don't slow typing.** The main thread was 92–97% idle. Each flooding terminal costs about one core in its alacritty PTY reader thread.
+- **A host terminal that falls behind blocked everything.** The main thread spent ~88% of its time in `write()` to stdout, and keys waited behind each write.
+- **Hooks were read one at a time.** One stalled or large report held up every agent's hooks.
+- **Not reproduced:** the lag in your real setup. Remaining suspects are claude itself in long sessions (below), iTerm2 falling behind, and a CPU saturated by busy terminals.
+
+**Online reports** (searched 2026-11-28):
+- Claude Code input lag in long sessions, near-full context, or large tool outputs in the history; "a fresh session fixes it": [#18943](https://claudeissues.com/issue/18943-bug-input-lag-slow-typing-echo-when-context-is-full-regression-from-2-0-x), [#53166](https://claudeissues.com/issue/53166-tui-input-lag-in-long-running-sessions-with-high-context-usage), [#19361](https://claudeissues.com/issue/19361-severe-input-lag-5s-per-keystroke-when-conversation-history-contains-large-tool).
+- Lag while a reply streams: [#11761](https://claudeissues.com/issue/11761-bug-terminal-input-stutters-during-streaming-responses-array-flatmap-blocks-even).
+- Lag under host CPU load: [#68758](https://claudeissues.com/issue/68758-bug-tui-input-lags-drops-keystrokes-under-heavy-host-cpu-load-e-g-compilation-ot).
+- Nobody reports lag with alacritty_terminal feeding ratatui. Advice from another terminal project is not to make the UI thread wait on the screen lock for input, and to log when it does: [par-term CONCURRENCY.md](https://docs.rs/crate/par-term/0.40.0/source/docs/architecture/CONCURRENCY.md).
+
+**Changes:**
+- **Always-on slow-input logging** (`src/latency_log.rs`, new):
+  - **What it follows:** each key press or paste, from the input thread reading it to the frame that shows it reaching the host. The breakdown is:
+    - queued: waiting for the main loop;
+    - handling;
+    - waiting for the program's first output after the key;
+    - drawing: until the frame with that output was written.
+  - **When it writes:** a second with anything slow in it ends in one `slow second:` line, so a long slow spell can't flood the log. "Slow" means:
+    - keys over 50 ms;
+    - frames over 16 ms, split into rendering and writing;
+    - keys a program didn't answer within 2 s.
+
+    Each line carries that second's load: frames, bytes out, time writing, inputs, hooks, and output events per session.
+  - **Logged on their own line, when they happen:**
+    - waits over 5 ms for a program's screen: `PtySession::lock_screen` (`src/pty_session.rs`) replaces the old `term()` accessor everywhere on the main thread;
+    - hook reports that take over 100 ms to arrive (`src/claude_hooks.rs`).
+  - **At startup:** a `slow-input logging: …` line lists the thresholds. `starting session N: …` now names the session id, so ids in the reports map to agents and shells.
+  - **Wiring:**
+    - `AppEvent::Input` carries the time it was read;
+    - `AppEvent::Redraw` carries the session and the time its output was parsed;
+    - `App`'s input handlers return where the input went (`Typed::Ui` or `Typed::Program(session)`).
+- **Frames written from their own thread** (`src/frame_writer.rs`, new):
+  - ratatui writes into a `FrameWriter`, which only collects bytes. The main loop hands each frame to the writer thread with `FrameSender::send_frame`, and that thread writes it in one `write_all` and answers with `AppEvent::FrameWritten`.
+  - While a frame is still being written, the main loop doesn't draw the next one but keeps handling keys and output. Frames merge, so a slow host makes the screen update less often but never delays the keys.
+  - A failed write ends the app with `writing to the terminal failed: …` (`AppEvent::OutputFailed`).
+  - On quit, `FrameSender::finish` waits for the frames already sent before the host terminal is restored.
+  - Frames go out in one write instead of 1 KB pieces. `CrosstermBackend::writer_mut` is behind an unstable ratatui feature, so collector and sender share the buffer through an `Rc<RefCell<…>>` instead.
+- **One thread per hook report** (`src/claude_hooks.rs` `start_hook_server`): a stalled or large report no longer holds up the others.
+
+**Verified end to end first** (same rig, new release build):
+
+| Scenario | before | after |
+|---|---|---|
+| Idle agent (median) | 33 ms | 32 ms, no log lines |
+| claude paused 1 s | 1017 ms for that key | 1020 ms. Logged `1 of 11 keys over 50 ms (worst 992 ms: 0.0 ms queued, 0.0 ms handling, 992 ms waiting for session 1, 0.3 ms drawing)` |
+| Linked flood (median) | 12 ms | 11 ms, no log lines; the flooding pane kept updating |
+| Saturated slow host (median) | 131 ms | 130 ms. Logged `0.0 ms queued, 1.8 ms waiting for session 1, 115 ms drawing`, frames `0.3 ms rendering, 79 ms writing 3 KB` |
+| Hook behind a stalled connection | 1798 ms | 2 ms |
+| 2 MB hook behind a stalled connection | client blocked 1797 ms | 6 ms |
+| A report sent slowly (300 ms) | (not logged) | `hook from session 1 took 305 ms to arrive (0 KB)` |
+
+- **What changed for the saturated host:** keys now reach claude within 2 ms. Before, they waited behind each write. The `sample` main thread went from ~88% in `write()` to 99.5% idle, with the frame writer thread doing the waiting. What you see still waits for the host, because the host is what's slow; the logs now say so.
+- **Also checked:**
+  - the restart and close of an exited shell;
+  - wheel scrollback with the `↑ 12 lines back` label;
+  - bracketed paste into a shell;
+  - the Ctrl+Shift shortcuts;
+  - typing in the prompt bar;
+  - a clean quit with no processes or sockets left;
+  - the terminal restored after quitting (main screen back, exit 0);
+  - first frame 4 ms after launch.
+
+**Then unit tests (10 new):**
+- `latency_log`:
+  - `a_key_sent_to_a_program_is_shown_by_the_first_frame_after_its_answer`;
+  - `a_key_typed_into_dispatcher_is_shown_by_the_next_frame`;
+  - `fast_keys_and_frames_are_not_reported`;
+  - `output_from_another_session_does_not_answer_the_key`;
+  - `a_key_the_program_never_answers_is_reported_after_two_seconds`;
+  - `a_slow_frame_is_split_into_rendering_and_writing`;
+  - `each_report_covers_one_finished_second_then_counting_starts_over`.
+- `frame_writer`:
+  - `frames_reach_the_terminal_whole_and_in_order`;
+  - `a_failed_write_is_reported`.
+- `claude_hooks`: `a_stalled_hook_connection_does_not_hold_up_other_reports`. It fails against the old one-at-a-time server and passes with the fix.
+
+84 tests pass. fmt, clippy `-D warnings`, the release build and `cargo audit` are clean.
+
+**When it's slow again:** `grep -E 'slow second|waited|took .* to arrive' ~/.config/dispatcher/dispatcher.log | tail`.
+- Most of the time `waiting for session N` means the program (claude) is slow.
+- Most of the time `drawing` or `writing` means the host terminal.
+- Most of the time `queued` means dispatcher's main loop.
+
+To compare, `claude --resume` the same session in a plain iTerm2 tab.
+
+---
+
+## 2026-11-28 17:53 EST: New agent asks for the folder first, with Tab completion
+
+**Request.** "When making a new agent I would like some folder name completion with tab. To get around the tab switching to the naming, let's just enter 1 at a time, folder name first."
+
+**Before:** the new-agent prompt (`n` in the overview) was one bar with two fields, `name ›` and `in ›`, and Tab switched between them. So Tab couldn't complete anything.
+
+**Now, two steps** (your choices from the plan Q&A: zsh-style cycling, and Esc on the name goes back):
+- **Step 1, `in › <folder>`**, filled in with the same default folder as before:
+  - Tab with one match fills it in with a trailing `/`, so the next Tab lists what's inside it.
+  - Tab with several matches fills in their shared prefix and lists them in the bar. Each further Tab fills in the next one, Shift+Tab goes back, and the selected one is highlighted.
+  - Any other key ends the cycle and edits as usual.
+  - With no match, the bar says `no matching folders`.
+  - Folders only (symlinks to folders count), case-sensitive, sorted. Hidden folders only show when what you typed starts with `.`. `~` becomes `~/`, and relative paths are taken from the launch folder.
+  - Enter checks the folder. A bad one shows `✕ no such directory: …` and stays on step 1.
+- **Step 2, `in <folder>   name › <placeholder>`:** the placeholder is still the unique name the agent will get. Enter starts claude, and Esc goes back to step 1 with both texts kept.
+- The new-terminal prompt (`b`) is unchanged; its Tab still switches fields.
+
+**Code:**
+- `src/paths.rs`:
+  - `expand_input` (`~` and relative paths), now shared by `resolve_directory` and the completion;
+  - `matching_folders` → `FolderMatches { parent, names }`;
+  - a test-only `test_tree::TempTree` (a folder tree in the temp dir, removed on drop).
+- `src/prompt.rs`:
+  - `AgentField` is replaced by `NewAgentStep { Folder, Name { cwd } }`;
+  - `NewAgentForm` now holds `base_dir` and `completion: Option<FolderCompletion>` and handles its own keys;
+  - the form checks its folder itself on Enter, so the app only sees `Submitted` from the name step.
+- `src/app.rs`:
+  - `create_agent` takes the checked `cwd` from the name step, and `bail!`s if it is called at the folder step;
+  - `default_agent_name` takes that `&Path`, so the bar no longer checks the folder on every frame.
+- `src/ui/bars.rs`:
+  - draws both steps and the match list;
+  - `visible_matches` keeps the selected match visible and counts the rest as `+N`;
+  - the prompt-bar hints now give way when the bar has no room for them. They used to collide with the text (`+2tab complete`); the e2e run found this with a long path.
+
+**Verified end to end first** (test tmux `-L dtest`, 160×48 and 80×48, clean env, release build, a throwaway folder tree in the session scratchpad):
+- The default folder plus Tab gave `~/Projects/dispatcher/`, and another Tab listed `claude_tmp  src  target` (no `.git`).
+- `al` + Tab gave `alp    alpha  alphabet  alpine`. Tab cycled alpha → alphabet → alpine → alpha, and Shift+Tab went back. The capture showed the selected name in white on `SELECTED`.
+- Typing after a cycle carried on from `alphabet/`, and → then Tab listed inside it (`no matching folders` for an empty one).
+- `.` listed `.hidden-cfg  .hidden-two`, `b` listed `beta  beta-link` (a symlink), `zzz` said no match, `~` gave `~/`, and a file was left out.
+- 30 matches: `+27`, and the selected one stayed visible while cycling past the end of the list and when wrapping backwards. At 80 columns the list shrank to fit beside the hints.
+- Enter on `nope` gave `✕ no such directory: nope`, and on a file gave `✕ not a directory`. Typing cleared the error.
+- Esc on the name step went back to step 1 and kept the typed name, and Esc on step 1 closed the bar.
+- A bracketed paste went into the folder (and cleared the list), and into the name on step 2.
+- Enter, Enter started a real claude agent named `dispatcher` in `~/Projects/dispatcher`. A second new agent in the same folder showed the placeholder `dispatcher-2`. The agent was then closed.
+- The new-terminal prompt still switched fields with Tab.
+
+**Then unit tests (10 new):**
+- `paths`:
+  - `tab_matches_only_folders_that_start_with_the_typed_name`;
+  - `tab_keeps_relative_and_home_paths_as_typed`.
+- `prompt`:
+  - `tab_fills_in_the_only_matching_folder_with_a_slash`;
+  - `tab_fills_the_shared_prefix_then_cycles_through_the_matches`;
+  - `tab_with_no_match_says_so_and_leaves_the_text`;
+  - `enter_checks_the_folder_before_asking_for_the_name`;
+  - `esc_on_the_name_goes_back_to_the_folder_and_esc_there_cancels`;
+  - `paste_goes_into_the_current_steps_field`.
+- `ui::bars`:
+  - `folder_matches_that_fit_are_all_shown`;
+  - `the_selected_folder_match_always_stays_visible`.
+
+74 tests pass. fmt, clippy `-D warnings`, the release build and `cargo audit` are clean; the only warning is the known local `rust-objcopy` one.
+
+---
+
 ## 2026-11-28 16:19 EST: Tabs no longer leave old text behind in panes
 
 **Report.** Old text stayed behind in a shell pane once its output filled the screen, as in a screenshot of the forge-gym-management side shell running `git status`. Rows came out as `iew.ts  modified:`, and fragments such as ` halah` and `ng.ts` floated on rows that should have been blank.
