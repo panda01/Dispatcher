@@ -4,6 +4,123 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-11-30 09:47 EST: New agents start in the launch folder
+
+**Request.** "when we go to make a new agent it should always be at the root folder we started the dispatcher in, not the folder we last opened."
+
+**Change** (`App::open_new_agent_prompt` in `src/app.rs`).
+- **Before:** the folder field was pre-filled with the cwd of the agent selected in the overview, which since worktrees is often `.dispatcher/worktrees/<name>`.
+- **Now:** it is always `launch_dir`, the folder dispatcher was started in. That folder is already the base for Tab completion and for relative paths.
+- **Unchanged:** the new-terminal prompt still starts in the current agent's folder (`default_directory`, now documented as the terminal default), so a shell opened next to an agent lands in its folder or worktree.
+
+**Verified end to end** (test tmux `-L dtest`, release build, launched from a scratch folder):
+- with an agent in `~/Projects/dispatcher` selected, `n` showed the scratch folder;
+- clicking `⌃⇧B + terminal` in that agent's view still showed `~/Projects/dispatcher`.
+
+**Test:** `new_agents_start_in_the_launch_folder_not_the_selected_agents` (128 tests). It fails when the old default is put back.
+
+---
+
+## 2026-11-30 09:28 EST: Click-drag copy: eight code-review fixes
+
+**Request.** Your review stop hook ran `/code-review` on the click-drag change. It reported 8 important findings and 4 nits. The important ones are fixed and verified here; the nits are listed in `TODO.md`.
+
+**1 and 3. Copies could land out of order, and a flood started unlimited pbcopy processes** (`src/clipboard.rs`).
+- **Cause.** Each copy had its own thread and pbcopy. A double-click then a triple-click could finish in either order. A program sending OSC 52 in a loop started one process per copy.
+- **Fix.** `Clipboard` is now one long-lived thread, started in `main` next to the others. It runs pbcopy for one copy at a time, in order. When several copies are waiting it runs only the newest, since the others would be replaced at once. The success log line (length only) moved there, so it is written once per pbcopy run.
+
+**2 and 6. New output mid-drag moved the selection; a key mid-drag could leave a highlight nothing cleared** (`src/mouse_selection.rs`).
+- **Cause.** `HeldSelection` kept the press point from the moment of the press. Output that scrolled the screen made that point stale, and rebuilding from it selected the wrong lines. The rebuild also brought back a selection that a key had cleared, without marking the pane as highlighted.
+- **Fix.** The selection is created at the press. An empty character selection selects nothing. Each drag now does alacritty's `update` then `include_all`, so both end cells are included from the press end alacritty keeps current. Nothing is stored, and nothing is rebuilt: a cleared selection stays cleared.
+
+**4. A release after the view changed was dropped** (`src/app.rs`).
+- **Fix.** `MouseGrab` keeps the last cell the mouse reached. If the pane is no longer drawn (Ctrl+G with the button down, say), the release still goes to it at that cell.
+
+**5. A crashed program's last screen couldn't be selected.**
+- **Fix.** Presses go to the program only while it runs (`mouse_goes_to_program`). Otherwise dispatcher selects, so a crash message can be copied.
+
+**7. UTF-8 mouse mode (1005) sent invalid bytes** (`src/input_encoding.rs`).
+- **Fix.** Coordinates from 95 up are now one UTF-8 character of up to two bytes, up to cell 2015, as in alacritty and xterm. The button stays one byte.
+
+**8. Two buttons at once confused the program.**
+- **Fix.** Drags and releases carry their own event's button. A program's grab now lasts past a release, so the second button's release reaches it too, until the next press.
+
+**Verified end to end** (same rig as the entry below: test tmux `-L dtest`, 160×48, clean env, release build; your clipboard's text saved and restored):
+
+| Fix | Check | Result |
+|---|---|---|
+| 1, 3 | A shell loop sent 300 OSC 52 copies | At most 1 pbcopy at a time; 112 runs; the clipboard ended on `copy 300`. |
+| 2 | Press on a line printing `49`, hold while 3 `tick` lines scroll it up, then drag | Copied `49` to `52`: the press end stayed on its text. |
+| 4 | Press and drag in a mouse-mode shell, Ctrl+G, release over the overview | `cat -v` showed the release `ESC[<0;15;2m` at the last cell. |
+| 5 | `kill -9` a shell after it turned mouse mode on and printed `some error text` | Dragging over its last screen highlighted and copied `some error text`. |
+| 6 | A key in the middle of a drag | The highlight went away and didn't come back; nothing was copied. |
+| 7 | Mode 1005, click at column 100 | Raw bytes `1b 5b 4d 20 c2 84 22`, release `… 23 c2 84 22`. |
+| 8 | Left down, right down, left up, right up | `<0;…M <2;…M <0;…m <2;…m`. |
+| Regression | Forward, backward and crossing drags, two rows, double- and triple-click | The same results as the entry below. A real claude fullscreen drag still copied through OSC 52 ("from session 3 (OSC 52)"). |
+
+**Tests** (127, up from 124): output arriving mid-drag; a selection cleared mid-drag stays cleared; UTF-8 mode, including its last reachable cell.
+
+---
+
+## 2026-11-30 09:13 EST: Click-drag copies text, as in tmux
+
+**Request.** "how can we make it so i can click drag highlight portions of the text and it is automatically copied to the keyboard like with tmux?" Until now dispatcher captured the mouse, so text could only be selected with iTerm2's Option-drag.
+
+**Your choices, from the plan review:**
+- claude panes get the mouse, as tmux does;
+- dispatcher's highlight stays after release, until the next click, key or paste;
+- double-click selects a word and triple-click selects a line.
+
+**How each press is routed** (`App::mouse_down` in `src/app.rs`, tmux's rule).
+- **The pane's program asked for the mouse:** it gets the press, the drag and the release, and does its own selecting. That covers claude in `"tui": "fullscreen"`, vim with `mouse=a` and htop (`program_wants_the_mouse`, shared with the wheel).
+- **Every other pane** (shells, less): dispatcher selects.
+- **The grab:** a press grabs its pane until the release, so the drag and the release go there even after the pointer leaves it. Coordinates stay clamped to the pane's edge (`PaneRegion::cell_at`).
+- **Focus:** a press on a pane also focuses it. In the agent view the panes are themselves click targets (Focus), so that target runs, and then the press goes on to the pane. The first end-to-end run caught this: the Focus target swallowed every press, so claude never saw a drag.
+
+**Forwarding** (`encode_mouse_report` in `src/input_encoding.rs`).
+- The wheel encoder became one encoder for press, drag (`+32`) and release. SGR uses `m` for a release; legacy reports send button 3. The wheel now calls it too, and its existing tests are unchanged.
+- Drags only go to programs that turned on drag or motion tracking (1002/1003). A click-only program (1000) gets the press and the release.
+
+**Dispatcher's selection** (new `src/mouse_selection.rs`).
+- **Built on alacritty_terminal's own selection** (`Term::selection`, `selection_to_string`). alacritty keeps it on its text while output scrolls, drops it when that text is overwritten, joins soft-wrapped lines, and keeps wide characters whole.
+- **`ClickCounter`:** presses within 500 ms on the same cell go character → word → line, and a fourth starts over.
+- **`HeldSelection::drag`** always includes both end cells, dragging either way. It rebuilds the selection only when a drag crosses back over the press point. Otherwise it calls `update`, so the press end stays where alacritty moved it as output scrolled.
+- **Drawing:** a selected cell is drawn with reverse video toggled (`src/terminal_view.rs`). A cell the program had already reversed shows normal, as in iTerm2.
+
+**One clipboard path** (new `src/clipboard.rs`).
+- **How it copies:** `/usr/bin/pbcopy`, on its own thread, with `LC_ALL=en_US.UTF-8`. pbcopy decodes its input with the locale, and `LC_ALL` overrides `LANG`.
+- **Failure:** shown as "couldn't copy: …" in the bottom bar, and logged.
+- **Why not OSC 52 to iTerm2:** iTerm2 ignores OSC 52 without a word unless "Applications in terminal may access clipboard" is on, and it's off by default.
+- **OSC 52 from programs:** a program's OSC 52 copy (`Event::ClipboardStore`) now becomes `AppEvent::CopyToClipboard` and takes the same path. That's how claude's fullscreen copy reaches macOS inside dispatcher. The log records only the length, never the text.
+- **Programs can't read the clipboard:** OSC 52 reads (`ClipboardLoad`) stay ignored on purpose.
+
+**Diagnostics.** `DISPATCHER_LOG_KEYS=1` now also logs each mouse event and which side a press went to.
+
+**Verified end to end first.** Rig: test tmux `-L dtest`, 160×48, clean env, release build. Mouse input went in as the SGR sequences iTerm2 sends. The highlight was read from `tmux capture-pane -e`, and the clipboard from `pbpaste`. Your clipboard's text was saved first and restored afterwards.
+
+| Pane | Check | Result |
+|---|---|---|
+| Shell | Forward drag, then backward drag over `alpha beta gamma` | Both copied `beta gamma`, both end cells included. Reverse video on exactly those cells, still there after release. |
+| Shell | A drag that crosses back over its press point | `ha beta`: the selection flipped around the press cell. |
+| Shell | Two rows; a 200-character line wrapped at 160 | `beta gamma\ncafé`; one 200-character line with no newline. |
+| Shell | `café ✓ end` | Correct UTF-8 bytes on the clipboard. |
+| Shell | Double-click, triple-click, 4th click on `gamma` | `gamma`; the whole line; the highlight cleared and nothing copied. |
+| Shell | A drag past the pane's top edge; selecting while 15 lines scrolled back | Clamped (`pha b`); copied the old lines `242\n243`. |
+| Shell | A key, a click elsewhere, a paste | Each cleared the highlight, and the key and paste still reached zsh. |
+| Shell | `printf '\e]52;c;…'` | The clipboard had `hello from osc52 ✓`. |
+| Shell, `cat -v` with mouse mode on | Press, two drags, release | `ESC[<0;12;2M ESC[<32;18;2M ESC[<32;31;2M ESC[<0;31;2m`, relative to the pane. In mode 1000 the drags were left out. |
+| Real claude 2.1.332, fullscreen, nothing submitted | Drag over a line of its output | Claude's own blue selection appeared, and its OSC 52 copy reached the clipboard ("session 1 put 25 characters on the clipboard (OSC 52)"). |
+| Agent view with a linked shell | A click on claude, then a drag in the shell | The click moved focus to claude (typed text landed in its prompt). The drag copied `beta gamma` with dispatcher's highlight and focused the shell. |
+| Timing | Typing after all of the above | No `slow second:` lines. |
+
+**Not driven end to end:** a pbcopy failure. It's called by absolute path, so it couldn't be broken without changing the code. The error path is the same notice-plus-log pattern used elsewhere.
+
+**Tests** (124, up from 110): the encoder's SGR and legacy press/drag/release; the routing rule; `ClickCounter`; drags forward, backward and crossing, multi-row, wrapped, word, line, scrolled back and clamped; reverse video toggling; `cell_at` clamping; OSC 52 store forwarded and load dropped. Breaking the backward-drag sides or the reverse toggle on purpose made the tests fail.
+
+**Tools:** Rust (alacritty_terminal's selection, std `Command`), pbcopy, tmux, `strings` on the claude binary (read-only) to find its `copyOnSelect` (on by default) and copy methods.
+
+---
+
 ## 2026-11-29 19:31 EST: Worktree agents: four code-review fixes
 
 **Request.** Your review stop hook ran `/code-review` on the worktree change. It reported 4 important findings and 7 nits. The important ones are fixed and verified here; the nits are listed in `TODO.md`.

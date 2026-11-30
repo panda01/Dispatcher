@@ -2,12 +2,14 @@ mod agent_status;
 mod app;
 mod app_event;
 mod claude_hooks;
+mod clipboard;
 mod frame_writer;
 mod host_colors;
 mod host_terminal;
 mod input_encoding;
 mod latency_log;
 mod logging;
+mod mouse_selection;
 mod paths;
 mod prompt;
 mod pty_events;
@@ -32,6 +34,7 @@ use signal_hook::iterator::Signals;
 
 use crate::app::{App, ClaudeLaunch};
 use crate::app_event::AppEvent;
+use crate::clipboard::Clipboard;
 use crate::frame_writer::{FIRST_FRAME, FrameSender, FrameWriter};
 use crate::host_terminal::HostOutput;
 use crate::logging::log;
@@ -97,9 +100,11 @@ fn run_ui(
     };
 
     let size = terminal.size().context("reading the terminal size")?;
+    let clipboard = Clipboard::start(app_events.clone())?;
     let mut app = App::new(
         host,
         app_events,
+        clipboard,
         claude_launch,
         Rect::new(0, 0, size.width, size.height),
         cwd,

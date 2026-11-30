@@ -63,6 +63,11 @@ What's done and what's left. Details and reasons for each change are in `AI_JOUR
   - or a new local branch and worktree in `<repo>/.dispatcher/worktrees/<name>`, started from origin's default branch. Nothing is pushed.
 
   `.dispatcher/` ignores itself through its own `.gitignore`. Closing an agent keeps its worktree; remove it yourself with `git worktree remove <path>`.
+- [x] **Click-drag copies, as in tmux** (2026-11-30):
+  - in shells, dispatcher highlights the drag and copies on release. The highlight stays until your next click, key or paste. Double-click copies a word, triple-click a line;
+  - programs that asked for the mouse (claude fullscreen, vim with `mouse=a`) get the press, drag and release, and select for themselves;
+  - their OSC 52 copies reach the macOS clipboard through pbcopy.
+- [x] **New agents start in the launch folder** (2026-11-30), not the selected agent's folder or worktree. New terminals still start next to the current agent.
 - [x] **Your `~/.zshrc`** skips the tmux picker inside dispatcher.
 - [x] **`git init` and first commits** (done by you).
 
@@ -123,8 +128,11 @@ If rich web panes inside dispatcher become important, that's the case for the de
 - [ ] TERMINALS strip: listening ports (":3000") by polling `lsof -nP -iTCP -sTCP:LISTEN` and `ps` every 3s and matching each terminal's process tree, plus uptime.
 
 ## 4. Milestone 6: polish
-- [ ] OSC 52: copying from claude or vim reaches the system clipboard (re-send it to iTerm2).
-- [ ] Forward mouse clicks and drags to programs that turned on mouse reporting, with coordinates relative to the pane. The wheel is done (2026-11-27); `encode_wheel_report` in `src/input_encoding.rs` is the starting point.
+- [x] OSC 52: copying from claude or vim reaches the system clipboard (done 2026-11-30, through pbcopy rather than iTerm2).
+- [x] Forward mouse clicks and drags to programs that turned on mouse reporting (done 2026-11-30).
+- [ ] Mouse follow-ups (2026-11-30):
+  - dragging past a pane's top or bottom edge doesn't scroll it, as tmux does;
+  - hover motion (no button held) isn't forwarded to programs in mode 1003.
 - [ ] Focus events: send `CSI I` / `CSI O` when switching panes, to programs that asked for them.
 - [ ] Bell marks a session as needing attention.
 - [ ] `?` help screen listing the keys.
@@ -149,6 +157,12 @@ If rich web panes inside dispatcher become important, that's the case for the de
 - [ ] **`check-ref-format` errors.** Every failure becomes "'X' can't be a branch name", even when git couldn't run (e.g. a moved main checkout).
 - [ ] **DRY:** `agent_badge` now builds the same plain `AgentBadge` three times. Extract a constructor.
 - [ ] **`git worktree list` and `canonicalize` of each worktree run on the key thread.** A worktree on a slow or auto-mounted volume would stall the UI.
+
+## Click-drag code-review nits (2026-11-30, not fixed yet)
+- [ ] **OSC 52 from any pane.** Every program, in any pane, can replace the clipboard without a word: a background log or a `cat` of untrusted output included. Accept it only from the focused pane, or show a notice when it happens.
+- [ ] **Middle and right presses don't focus the pane.** Only a left press runs the Focus target, so the program gets the press while keys still go to the other pane. `mouse_down`'s doc comment says a press focuses.
+- [ ] **A quick click back on a drag's start cell counts as a double-click.** It then replaces the copied range with a word. Reset `ClickCounter` once a press becomes a drag, as iTerm2 and alacritty do.
+- [ ] **The cursor cell at a selection's end isn't highlighted, but is copied.** `contains_cell` keeps alacritty's "don't invert the block cursor" rule. Pass `CursorShape::Hidden`, since iTerm2 draws the cursor.
 
 ## Smaller code-review findings (2026-11-29, not fixed yet)
 - [ ] **Slow-key log:** any output from the program counts as a key's answer, so lag while claude streams can be missed. Count only a cursor move, or a change to the character under the cursor.
@@ -177,7 +191,6 @@ If rich web panes inside dispatcher become important, that's the case for the de
   - silent keys (a password prompt, an ignored key) count as "got no output", and towards the key total.
 
 ## Known limits (not scheduled)
-- Selecting text with the mouse needs Option-drag, because dispatcher captures the mouse.
 - The "? follow-up" tag is a heuristic: the reply's last line ends with `?`. Only permission prompts and question dialogs count as ▲ NEEDS INPUT.
 - Declining a permission prompt with plain "No" or Esc leaves the agent on ▲ NEEDS INPUT until the next prompt. Confirmed 2026-11-29: no hook fires, and `apply_title` only clears a working agent. Declining *with feedback* is fine: claude's next tool clears it.
 - While a permission prompt is open, a tool that *starts* (PreToolUse) clears it, because that's how claude moving on after a decline looks. A parallel tool whose start is reported after the other call's prompt would clear it too. That's rare: the prompt only comes after its own call's PreToolUse hook has finished.

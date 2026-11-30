@@ -12,7 +12,7 @@ mod status;
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::Span;
 
@@ -26,11 +26,29 @@ pub struct ClickTarget {
     pub command: Command,
 }
 
-/// Where a program's terminal is drawn, for routing the scroll wheel.
+/// Where a program's terminal is drawn, for routing the mouse.
 #[derive(Clone, Copy, Debug)]
 pub struct PaneRegion {
     pub area: Rect,
     pub item: ItemId,
+}
+
+impl PaneRegion {
+    /// The pane's cell under `position`, relative to the pane. A position outside
+    /// the pane is moved onto its nearest edge, so a drag that leaves the pane
+    /// keeps going along it, as in tmux.
+    pub fn cell_at(&self, position: Position) -> Position {
+        Position::new(
+            position
+                .x
+                .saturating_sub(self.area.x)
+                .min(self.area.width.saturating_sub(1)),
+            position
+                .y
+                .saturating_sub(self.area.y)
+                .min(self.area.height.saturating_sub(1)),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -127,4 +145,20 @@ impl<'a> RowWriter<'a> {
 
 pub fn text_width(text: &str) -> u16 {
     Span::raw(text).width() as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_outside_the_pane_maps_to_its_nearest_edge() {
+        let pane = PaneRegion {
+            area: Rect::new(100, 2, 60, 20),
+            item: 1,
+        };
+        assert_eq!(pane.cell_at(Position::new(107, 2)), Position::new(7, 0));
+        assert_eq!(pane.cell_at(Position::new(3, 0)), Position::new(0, 0));
+        assert_eq!(pane.cell_at(Position::new(400, 400)), Position::new(59, 19));
+    }
 }

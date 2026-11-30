@@ -45,6 +45,24 @@ pub enum WheelDirection {
     Down,
 }
 
+/// The button a mouse report is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportButton {
+    Left,
+    Middle,
+    Right,
+    Wheel(WheelDirection),
+}
+
+/// What happened to the button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportAction {
+    Press,
+    /// The pointer moved while the button was held.
+    Drag,
+    Release,
+}
+
 /// A wheel tick as a mouse report, for programs that asked for the mouse
 /// (claude's fullscreen view, vim with mouse=a, htop). `column` and `line` are
 /// 0-based within the pane. `None` when the legacy encoding can't reach the cell.
@@ -55,27 +73,75 @@ pub fn encode_wheel_report(
     modifiers: KeyModifiers,
     mode: TermMode,
 ) -> Option<Vec<u8>> {
-    let mut button: u16 = match direction {
-        WheelDirection::Up => 64,
-        WheelDirection::Down => 65,
+    encode_mouse_report(
+        ReportButton::Wheel(direction),
+        ReportAction::Press,
+        column,
+        line,
+        modifiers,
+        mode,
+    )
+}
+
+/// A press, drag or release as the mouse report xterm would send, for programs
+/// that asked for the mouse. `column` and `line` are 0-based within the pane.
+/// `None` when the legacy encoding can't reach the cell.
+pub fn encode_mouse_report(
+    button: ReportButton,
+    action: ReportAction,
+    column: u16,
+    line: u16,
+    modifiers: KeyModifiers,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    let sgr = mode.contains(TermMode::SGR_MOUSE);
+    let mut code: u16 = match button {
+        // Legacy reports can't say which button was released: every release is 3.
+        _ if action == ReportAction::Release && !sgr => 3,
+        ReportButton::Left => 0,
+        ReportButton::Middle => 1,
+        ReportButton::Right => 2,
+        ReportButton::Wheel(WheelDirection::Up) => 64,
+        ReportButton::Wheel(WheelDirection::Down) => 65,
     };
+    if action == ReportAction::Drag {
+        code += 32;
+    }
     if modifiers.contains(KeyModifiers::SHIFT) {
-        button += 4;
+        code += 4;
     }
     if modifiers.contains(KeyModifiers::ALT) {
-        button += 8;
+        code += 8;
     }
     if modifiers.contains(KeyModifiers::CONTROL) {
-        button += 16;
+        code += 16;
     }
     let (x, y) = (column + 1, line + 1);
-    if mode.contains(TermMode::SGR_MOUSE) {
-        return Some(format!("\x1b[<{button};{x};{y}M").into_bytes());
+    if sgr {
+        let final_byte = if action == ReportAction::Release {
+            'm'
+        } else {
+            'M'
+        };
+        return Some(format!("\x1b[<{code};{x};{y}{final_byte}").into_bytes());
     }
-    // Legacy reports carry each value as one byte offset by 32, so they stop at cell 223
-    // (xterm drops reports past it too).
-    let byte = |value: u16| u8::try_from(32 + value).ok();
-    Some(vec![ESC, b'[', b'M', byte(button)?, byte(x)?, byte(y)?])
+    // Legacy reports carry each value offset by 32: as one byte, so they stop at
+    // cell 223 (xterm drops reports past it too), or in UTF-8 mode (1005) as one
+    // character of up to two bytes, so they stop at cell 2015. The button stays
+    // one byte either way, as in xterm and alacritty.
+    let utf8 = mode.contains(TermMode::UTF8_MOUSE);
+    let coordinate = |value: u16| -> Option<Vec<u8>> {
+        let offset = 32 + u32::from(value);
+        if utf8 && offset <= 0x7ff {
+            char::from_u32(offset).map(|character| character.to_string().into_bytes())
+        } else {
+            u8::try_from(offset).ok().map(|byte| vec![byte])
+        }
+    };
+    let mut report = vec![ESC, b'[', b'M', u8::try_from(32 + code).ok()?];
+    report.extend(coordinate(x)?);
+    report.extend(coordinate(y)?);
+    Some(report)
 }
 
 /// The xterm/kitty modifier parameter: 1 + shift(1) + alt(2) + ctrl(4) + super(8).
@@ -382,6 +448,88 @@ mod tests {
             encode_wheel_report(WheelDirection::Up, 0, 223, NONE, legacy),
             None
         );
+    }
+
+    #[test]
+    fn sgr_reports_press_drag_and_release_of_each_button() {
+        let sgr = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
+        let report = |button, action, modifiers| {
+            encode_mouse_report(button, action, 11, 1, modifiers, sgr).unwrap()
+        };
+        assert_eq!(
+            report(ReportButton::Left, ReportAction::Press, NONE),
+            b"\x1b[<0;12;2M"
+        );
+        assert_eq!(
+            report(ReportButton::Left, ReportAction::Drag, NONE),
+            b"\x1b[<32;12;2M"
+        );
+        // SGR says which button came up, with a lowercase final byte.
+        assert_eq!(
+            report(ReportButton::Left, ReportAction::Release, NONE),
+            b"\x1b[<0;12;2m"
+        );
+        assert_eq!(
+            report(ReportButton::Middle, ReportAction::Press, NONE),
+            b"\x1b[<1;12;2M"
+        );
+        assert_eq!(
+            report(ReportButton::Right, ReportAction::Release, NONE),
+            b"\x1b[<2;12;2m"
+        );
+        assert_eq!(
+            report(ReportButton::Left, ReportAction::Drag, SHIFT | CTRL),
+            b"\x1b[<52;12;2M"
+        );
+    }
+
+    #[test]
+    fn legacy_reports_release_every_button_as_three() {
+        let legacy = TermMode::MOUSE_DRAG;
+        let report =
+            |button, action| encode_mouse_report(button, action, 40, 18, NONE, legacy).unwrap();
+        assert_eq!(
+            report(ReportButton::Left, ReportAction::Press),
+            b"\x1b[M I3"
+        );
+        assert_eq!(report(ReportButton::Left, ReportAction::Drag), b"\x1b[M@I3");
+        assert_eq!(
+            report(ReportButton::Right, ReportAction::Release),
+            b"\x1b[M#I3"
+        );
+        assert_eq!(
+            encode_mouse_report(
+                ReportButton::Left,
+                ReportAction::Press,
+                223,
+                0,
+                NONE,
+                legacy
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn utf8_mode_reports_far_cells_as_two_byte_characters() {
+        let utf8 = TermMode::MOUSE_DRAG | TermMode::UTF8_MOUSE;
+        let press = |column| {
+            encode_mouse_report(
+                ReportButton::Left,
+                ReportAction::Press,
+                column,
+                0,
+                NONE,
+                utf8,
+            )
+        };
+        // Cell 95 is the last one-byte value (32 + 95 = 127).
+        assert_eq!(press(94).unwrap(), b"\x1b[M \x7f!");
+        // Cell 100 is 132: U+0084, two bytes.
+        assert_eq!(press(99).unwrap(), b"\x1b[M \xc2\x84!");
+        // The last cell UTF-8 mode can reach is 2015 (U+07FF).
+        assert_eq!(press(2014).unwrap(), b"\x1b[M \xdf\xbf!");
+        assert_eq!(press(2015), None);
     }
 
     #[test]

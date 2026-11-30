@@ -47,4 +47,8 @@ pub enum AppEvent {
     /// The new worktree for this agent is ready (the folder claude starts in),
     /// or creating it failed (git's message).
     WorktreeReady(ItemId, Result<PathBuf, String>),
+    /// The program put text on the clipboard (OSC 52), as claude does when it copies.
+    CopyToClipboard(SessionId, String),
+    /// Putting text on the clipboard failed; why.
+    CopyFailed(String),
 }

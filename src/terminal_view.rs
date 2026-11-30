@@ -57,6 +57,7 @@ fn draw_screen_rows<T: EventListener>(
     let content = term.renderable_content();
     let display_offset = content.display_offset as i32;
     let colors = content.colors;
+    let (cursor, selection) = (content.cursor, content.selection);
     for indexed in content.display_iter {
         let row = indexed.point.line.0 + display_offset - first_row;
         let column = indexed.point.column.0;
@@ -71,8 +72,10 @@ fn draw_screen_rows<T: EventListener>(
         let Some(cell) = buf.cell_mut((area.x + column as u16, area.y + row as u16)) else {
             continue;
         };
+        let selected = selection
+            .is_some_and(|selection| selection.contains_cell(&indexed, cursor.point, cursor.shape));
         cell.set_symbol(&cell_symbol(grid_cell));
-        cell.set_style(cell_style(grid_cell, colors));
+        cell.set_style(cell_style(grid_cell, colors, selected));
     }
 }
 
@@ -111,7 +114,9 @@ fn cell_symbol(cell: &GridCell) -> String {
     symbol
 }
 
-fn cell_style(cell: &GridCell, colors: &Colors) -> Style {
+/// A `selected` cell is drawn in reverse video; one that was already reversed
+/// is drawn normally, as in iTerm2.
+fn cell_style(cell: &GridCell, colors: &Colors, selected: bool) -> Style {
     let mut modifiers = Modifier::empty();
     let flag_modifiers = [
         (Flags::BOLD, Modifier::BOLD),
@@ -126,6 +131,9 @@ fn cell_style(cell: &GridCell, colors: &Colors) -> Style {
         if cell.flags.intersects(flag) {
             modifiers |= modifier;
         }
+    }
+    if selected {
+        modifiers.toggle(Modifier::REVERSED);
     }
     Style::default()
         .fg(to_host_color(cell.fg, colors))
@@ -241,6 +249,31 @@ mod tests {
                 .all(|cell| !cell.symbol().contains('\t'))
         );
         assert_eq!(rows(&buf, area), vec!["old text", "        X"]);
+    }
+
+    #[test]
+    fn selected_cells_are_drawn_in_reverse_video() {
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+
+        // "ok" is reversed by the program itself.
+        let mut term = terminal_with_output("ab \x1b[7mok\x1b[0m");
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(1)),
+            Side::Left,
+        );
+        selection.update(Point::new(Line(0), Column(3)), Side::Right);
+        term.selection = Some(selection);
+        let area = Rect::new(0, 0, 10, 1);
+        let mut buf = Buffer::empty(area);
+        render_terminal(&term, area, &mut buf);
+        let reversed: Vec<bool> = (0..5)
+            .map(|x| buf[(x, 0)].modifier.contains(Modifier::REVERSED))
+            .collect();
+        // a: not selected; "b " selected; "o" selected and already reversed, so
+        // it shows normal; "k" reversed by the program, not selected.
+        assert_eq!(reversed, vec![false, true, true, false, true]);
     }
 
     #[test]

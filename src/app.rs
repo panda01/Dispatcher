@@ -19,10 +19,15 @@ use ratatui::layout::{Position, Rect};
 use crate::agent_status::AgentActivity;
 use crate::app_event::{AppEvent, SessionId};
 use crate::claude_hooks::{SESSION_VAR, SOCKET_VAR};
+use crate::clipboard::Clipboard;
 use crate::host_colors::HostTerminalInfo;
-use crate::input_encoding::{WheelDirection, encode_key, encode_paste, encode_wheel_report};
+use crate::input_encoding::{
+    ReportAction, ReportButton, WheelDirection, encode_key, encode_mouse_report, encode_paste,
+    encode_wheel_report,
+};
 use crate::latency_log::{LatencyLog, Typed};
 use crate::logging::log;
+use crate::mouse_selection::{ClickCounter, extend_selection, grid_point, start_selection};
 use crate::paths::{directory_name, display_path, resolve_directory};
 use crate::prompt::{
     ConfirmAction, Confirmation, LinkChoice, LinkTerminalForm, NameEffect, NewAgentForm,
@@ -134,10 +139,18 @@ pub struct App {
     cell_pixels: (u16, u16),
     launch_dir: PathBuf,
     app_events: Sender<AppEvent>,
+    clipboard: Clipboard,
     next_session_id: SessionId,
     click_targets: Vec<ClickTarget>,
     pane_regions: Vec<PaneRegion>,
-    /// `DISPATCHER_LOG_KEYS=1` logs every key event, to diagnose what the host terminal sends.
+    /// The pane that gets the mouse until the button is released.
+    mouse_grab: Option<MouseGrab>,
+    /// The pane showing dispatcher's selection highlight, cleared by the next
+    /// click, key or paste.
+    highlighted: Option<ItemId>,
+    clicks: ClickCounter,
+    /// `DISPATCHER_LOG_KEYS=1` logs every key and mouse event, to diagnose what
+    /// the host terminal sends and where a press goes.
     log_keys: bool,
     /// `DISPATCHER_LOG_HOOKS=1` logs hook payloads (in the hook server) and window titles.
     log_hooks: bool,
@@ -153,6 +166,7 @@ impl App {
     pub fn new(
         host: HostTerminalInfo,
         app_events: Sender<AppEvent>,
+        clipboard: Clipboard,
         claude_launch: ClaudeLaunch,
         screen: Rect,
         launch_dir: &Path,
@@ -174,9 +188,13 @@ impl App {
             cell_pixels: host_cell_pixels().unwrap_or(FALLBACK_CELL_PIXELS),
             launch_dir: launch_dir.to_path_buf(),
             app_events,
+            clipboard,
             next_session_id: 0,
             click_targets: Vec::new(),
             pane_regions: Vec::new(),
+            mouse_grab: None,
+            highlighted: None,
+            clicks: ClickCounter::default(),
             log_keys: std::env::var("DISPATCHER_LOG_KEYS").is_ok_and(|value| value == "1"),
             log_hooks: std::env::var("DISPATCHER_LOG_HOOKS").is_ok_and(|value| value == "1"),
             latency: LatencyLog::default(),
@@ -265,6 +283,10 @@ impl App {
                 }
             }
             AppEvent::WorktreeReady(agent, result) => self.worktree_ready(agent, result),
+            AppEvent::CopyToClipboard(session, text) => {
+                self.copy_to_clipboard(text, format!("session {session} (OSC 52)"));
+            }
+            AppEvent::CopyFailed(error) => self.copy_failed(&error),
         }
     }
 
@@ -481,6 +503,7 @@ impl App {
             ));
         }
         self.notice = None;
+        self.clear_highlight();
         if self.prompt.is_some() {
             self.handle_prompt_key(&key);
             return Typed::Ui;
@@ -570,6 +593,7 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: &str) -> Typed {
+        self.clear_highlight();
         if let Some(prompt) = &mut self.prompt {
             prompt.paste(text);
             return Typed::Ui;
@@ -592,20 +616,17 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.log_keys {
+            log(format!(
+                "mouse {:?} at {},{} modifiers {:?}",
+                mouse.kind, mouse.column, mouse.row, mouse.modifiers
+            ));
+        }
         let position = Position::new(mouse.column, mouse.row);
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                // Later targets are drawn on top of earlier ones (a button inside a pane).
-                let target = self
-                    .click_targets
-                    .iter()
-                    .rev()
-                    .find(|target| target.area.contains(position));
-                if let Some(target) = target.copied() {
-                    self.notice = None;
-                    self.run(target.command);
-                }
-            }
+            MouseEventKind::Down(button) => self.mouse_down(button, position, mouse.modifiers),
+            MouseEventKind::Drag(button) => self.mouse_drag(button, position, mouse.modifiers),
+            MouseEventKind::Up(button) => self.mouse_up(button, position, mouse.modifiers),
             MouseEventKind::ScrollUp => {
                 self.scroll_pane_at(position, WheelDirection::Up, mouse.modifiers)
             }
@@ -616,17 +637,174 @@ impl App {
         }
     }
 
+    /// A left press on a button runs it. A press in a pane focuses it, then
+    /// grabs the mouse for that pane until the release: the program gets it if
+    /// it asked for the mouse, otherwise a left press starts dispatcher's selection.
+    fn mouse_down(&mut self, button: MouseButton, position: Position, modifiers: KeyModifiers) {
+        self.clear_highlight();
+        self.mouse_grab = None;
+        if button == MouseButton::Left {
+            // Later targets are drawn on top of earlier ones (a button inside a pane).
+            let target = self
+                .click_targets
+                .iter()
+                .rev()
+                .find(|target| target.area.contains(position));
+            if let Some(target) = target.copied() {
+                self.notice = None;
+                self.run(target.command);
+                // A pane's own target only focuses it. As in tmux, the press
+                // then goes on to the pane; any other button ends here.
+                if !matches!(target.command, Command::Focus(_)) {
+                    return;
+                }
+            }
+        }
+        let Some(region) = self.pane_at(position) else {
+            return;
+        };
+        let Some(process) = self.processes.get(&region.item) else {
+            return;
+        };
+        let cell = region.cell_at(position);
+        let grabbed_by = if mouse_goes_to_program(process) {
+            report_to_program(process, button, ReportAction::Press, cell, modifiers);
+            GrabbedBy::Program
+        } else if button == MouseButton::Left {
+            let kind = self.clicks.press(position, Instant::now());
+            let mut screen = process.pty.lock_screen();
+            let point = grid_point(&*screen, cell);
+            start_selection(&mut *screen, point, kind);
+            self.highlighted = Some(region.item);
+            GrabbedBy::Selection
+        } else {
+            return;
+        };
+        if self.log_keys {
+            log(format!(
+                "the press in {:?} goes to {grabbed_by:?}",
+                region.item
+            ));
+        }
+        self.mouse_grab = Some(MouseGrab {
+            item: region.item,
+            grabbed_by,
+            last_cell: cell,
+        });
+    }
+
+    /// A drag goes to the grabbed pane, along its edge once the pointer leaves it.
+    fn mouse_drag(&mut self, button: MouseButton, position: Position, modifiers: KeyModifiers) {
+        let Some(mut grab) = self.mouse_grab else {
+            return;
+        };
+        grab.last_cell = self.grabbed_cell(&grab, position);
+        self.mouse_grab = Some(grab);
+        let Some(process) = self.processes.get(&grab.item) else {
+            return;
+        };
+        match grab.grabbed_by {
+            GrabbedBy::Program => {
+                // A program that asked only for clicks (mode 1000) gets the press and the release.
+                if process
+                    .pty
+                    .mode()
+                    .intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+                {
+                    report_to_program(
+                        process,
+                        button,
+                        ReportAction::Drag,
+                        grab.last_cell,
+                        modifiers,
+                    );
+                }
+            }
+            GrabbedBy::Selection => {
+                let mut screen = process.pty.lock_screen();
+                let point = grid_point(&*screen, grab.last_cell);
+                extend_selection(&mut *screen, point);
+            }
+        }
+    }
+
+    /// The release goes to the grabbed pane. Dispatcher's selection goes to the
+    /// clipboard, stays highlighted, and ends the grab.
+    fn mouse_up(&mut self, button: MouseButton, position: Position, modifiers: KeyModifiers) {
+        let Some(grab) = self.mouse_grab else {
+            return;
+        };
+        let cell = self.grabbed_cell(&grab, position);
+        let Some(process) = self.processes.get(&grab.item) else {
+            return;
+        };
+        match grab.grabbed_by {
+            // A program's grab outlives the release: with two buttons down, the
+            // other release must reach it too. The next press replaces the grab.
+            GrabbedBy::Program => {
+                report_to_program(process, button, ReportAction::Release, cell, modifiers)
+            }
+            GrabbedBy::Selection => {
+                let text = process.pty.lock_screen().selection_to_string();
+                self.mouse_grab = None;
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    self.copy_to_clipboard(text, "a selection".into());
+                }
+            }
+        }
+    }
+
+    /// The grabbed pane's cell under `position`. While the pane isn't drawn (the
+    /// view changed with the button down), the last cell the mouse reached.
+    fn grabbed_cell(&self, grab: &MouseGrab, position: Position) -> Position {
+        self.pane_region(grab.item)
+            .map_or(grab.last_cell, |region| region.cell_at(position))
+    }
+
+    /// Removes dispatcher's highlight; what it copied stays on the clipboard.
+    fn clear_highlight(&mut self) {
+        if let Some(item) = self.highlighted.take()
+            && let Some(process) = self.processes.get(&item)
+        {
+            process.pty.lock_screen().selection = None;
+        }
+    }
+
+    /// `source` says what copied the text, for the log.
+    fn copy_to_clipboard(&mut self, text: String, source: String) {
+        if let Err(error) = self.clipboard.copy(text, source) {
+            self.copy_failed(&format!("{error:#}"));
+        }
+    }
+
+    fn copy_failed(&mut self, error: &str) {
+        log(format!("couldn't copy: {error}"));
+        self.notice = Some(format!("couldn't copy: {error}"));
+    }
+
+    /// The pane drawn at `position`.
+    fn pane_at(&self, position: Position) -> Option<PaneRegion> {
+        self.pane_regions
+            .iter()
+            .find(|region| region.area.contains(position))
+            .copied()
+    }
+
+    /// Where `item`'s pane is drawn.
+    fn pane_region(&self, item: ItemId) -> Option<PaneRegion> {
+        self.pane_regions
+            .iter()
+            .find(|region| region.item == item)
+            .copied()
+    }
+
     fn scroll_pane_at(
         &mut self,
         position: Position,
         direction: WheelDirection,
         modifiers: KeyModifiers,
     ) {
-        let Some(region) = self
-            .pane_regions
-            .iter()
-            .find(|region| region.area.contains(position))
-        else {
+        let Some(region) = self.pane_at(position) else {
             return;
         };
         let Some(process) = self.processes.get(&region.item) else {
@@ -636,8 +814,9 @@ impl App {
         match wheel_action(mode) {
             WheelAction::ReportToProgram => {
                 // One report per tick, exactly what the program would get from iTerm2; it scrolls itself.
-                let (column, line) = (position.x - region.area.x, position.y - region.area.y);
-                if let Some(report) = encode_wheel_report(direction, column, line, modifiers, mode)
+                let cell = region.cell_at(position);
+                if let Some(report) =
+                    encode_wheel_report(direction, cell.x, cell.y, modifiers, mode)
                 {
                     process.pty.write(report);
                 }
@@ -825,6 +1004,8 @@ impl App {
         }
     }
 
+    /// Where a new terminal starts: the folder of the terminal or agent in view
+    /// (or selected in the overview), else the folder dispatcher was launched in.
     fn default_directory(&self) -> String {
         let directory = match self.view {
             View::Terminal { terminal } => self
@@ -840,7 +1021,9 @@ impl App {
     }
 
     fn open_new_agent_prompt(&mut self) {
-        let form = NewAgentForm::new(&self.default_directory(), &self.launch_dir);
+        // Always the launch folder, not the current agent's: that is often its
+        // worktree, and new agents belong in the main checkout.
+        let form = NewAgentForm::new(&display_path(&self.launch_dir), &self.launch_dir);
         self.prompt = Some(Prompt::new(PromptKind::NewAgent(form)));
     }
 
@@ -1274,6 +1457,62 @@ fn ctrl_letter(key: &KeyEvent, with_shift: bool) -> Option<char> {
     }
 }
 
+/// Which pane gets the mouse from a press until its release. As in tmux, the
+/// drag and the release go there even after the pointer leaves it.
+#[derive(Clone, Copy, Debug)]
+struct MouseGrab {
+    item: ItemId,
+    grabbed_by: GrabbedBy,
+    /// The last cell the mouse reached in the pane, for a release that comes
+    /// after the pane left the screen.
+    last_cell: Position,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GrabbedBy {
+    /// The program asked for the mouse and does its own selecting and copying
+    /// (claude's fullscreen view, vim with mouse=a).
+    Program,
+    /// Dispatcher selects the text (in the pane's terminal) and copies it on release.
+    Selection,
+}
+
+/// The program turned on mouse reporting (claude's fullscreen view, vim with
+/// mouse=a, htop). As in tmux, it then gets the mouse: clicks, drags and the wheel.
+fn program_wants_the_mouse(mode: TermMode) -> bool {
+    mode.intersects(TermMode::MOUSE_MODE)
+}
+
+/// The program gets the mouse while it runs with mouse reporting on. A program
+/// that crashed with reporting on can't answer, so dispatcher selects its last
+/// screen instead, and the error can be copied.
+fn mouse_goes_to_program(process: &Process) -> bool {
+    process.pty.is_running() && program_wants_the_mouse(process.pty.mode())
+}
+
+fn report_button(button: MouseButton) -> ReportButton {
+    match button {
+        MouseButton::Left => ReportButton::Left,
+        MouseButton::Middle => ReportButton::Middle,
+        MouseButton::Right => ReportButton::Right,
+    }
+}
+
+/// Sends a mouse report to the program, at `cell` within its pane.
+fn report_to_program(
+    process: &Process,
+    button: MouseButton,
+    action: ReportAction,
+    cell: Position,
+    modifiers: KeyModifiers,
+) {
+    let mode = process.pty.mode();
+    let button = report_button(button);
+    if let Some(report) = encode_mouse_report(button, action, cell.x, cell.y, modifiers, mode) {
+        process.pty.write(report);
+    }
+}
+
 /// What the mouse wheel does over a pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WheelAction {
@@ -1288,7 +1527,7 @@ enum WheelAction {
 /// Decided by the modes the program turned on, in the order iTerm2 and alacritty use.
 /// The mouse comes first: claude's fullscreen view is on the alternate screen too.
 fn wheel_action(mode: TermMode) -> WheelAction {
-    if mode.intersects(TermMode::MOUSE_MODE) {
+    if program_wants_the_mouse(mode) {
         WheelAction::ReportToProgram
     } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
         WheelAction::ArrowKeys
@@ -1355,13 +1594,37 @@ mod tests {
             settings_json: "{}".into(),
             socket_path: PathBuf::from("/tmp/unused.sock"),
         };
+        let clipboard = Clipboard::start(app_events.clone()).unwrap();
         App::new(
             host,
             app_events,
+            clipboard,
             claude_launch,
             Rect::new(0, 0, 160, 48),
             Path::new("/tmp"),
         )
+    }
+
+    #[test]
+    fn new_agents_start_in_the_launch_folder_not_the_selected_agents() {
+        let mut app = app_without_processes();
+        let elsewhere = Path::new("/somewhere/else");
+        let agent = app.workspace.add_agent("api", elsewhere);
+        app.select_in_overview(agent);
+        app.run(Command::NewAgent);
+        let Some(PromptKind::NewAgent(form)) = app.prompt.as_ref().map(|prompt| &prompt.kind)
+        else {
+            panic!("the new-agent prompt didn't open");
+        };
+        assert_eq!(form.directory.text(), "/tmp");
+        // A new terminal still starts next to the agent.
+        app.prompt = None;
+        app.run(Command::NewTerminal);
+        let Some(PromptKind::NewTerminal(form)) = app.prompt.as_ref().map(|prompt| &prompt.kind)
+        else {
+            panic!("the new-terminal prompt didn't open");
+        };
+        assert_eq!(form.directory.text(), "/somewhere/else");
     }
 
     #[test]
@@ -1393,6 +1656,23 @@ mod tests {
             app.shortcut_command(&ctrl_shift('t')),
             Some(Command::ToggleFocus)
         );
+    }
+
+    #[test]
+    fn presses_go_to_programs_that_asked_for_the_mouse() {
+        // claude's fullscreen view, vim with mouse=a, and click-only programs.
+        for mode in [
+            TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE,
+            TermMode::MOUSE_DRAG,
+            TermMode::MOUSE_REPORT_CLICK,
+        ] {
+            assert!(program_wants_the_mouse(TermMode::default() | mode));
+        }
+        // A shell, and less on the alternate screen: dispatcher selects.
+        assert!(!program_wants_the_mouse(TermMode::default()));
+        assert!(!program_wants_the_mouse(
+            TermMode::default() | TermMode::ALT_SCREEN
+        ));
     }
 
     #[test]
