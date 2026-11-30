@@ -23,10 +23,10 @@ use crate::host_colors::HostTerminalInfo;
 use crate::input_encoding::{WheelDirection, encode_key, encode_paste, encode_wheel_report};
 use crate::latency_log::{LatencyLog, Typed};
 use crate::logging::log;
-use crate::paths::{display_path, resolve_directory};
+use crate::paths::{directory_name, display_path, resolve_directory};
 use crate::prompt::{
-    ConfirmAction, Confirmation, LinkChoice, LinkTerminalForm, NewAgentForm, NewAgentStep,
-    NewTerminalForm, Prompt, PromptKind, PromptOutcome, TerminalField, TextField,
+    ConfirmAction, Confirmation, LinkChoice, LinkTerminalForm, NameEffect, NewAgentForm,
+    NewAgentStep, NewTerminalForm, Prompt, PromptKind, PromptOutcome, TerminalField, TextField,
 };
 use crate::pty_session::{PaneSize, PtySession, stop_children, stop_in_background};
 use crate::spawn_spec::{SpawnSpec, claude_spec, shell_spec};
@@ -34,6 +34,7 @@ use crate::terminal_view::CursorPlacement;
 use crate::ui::layout::{pane_areas, screen_areas, shell_pane_size};
 use crate::ui::{self, ClickTarget, PaneRegion};
 use crate::workspace::{ItemId, ItemKind, Workspace};
+use crate::worktree::{RepoWorktrees, check_new_branch, create_worktree_in_background};
 
 const SCROLL_LINES_PER_WHEEL_TICK: i32 = 3;
 /// Used when the host terminal doesn't report its pixel size.
@@ -95,6 +96,15 @@ pub struct Process {
     exited_at: Option<Instant>,
 }
 
+/// An agent whose new worktree isn't ready yet; claude starts once it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeSetup {
+    /// `main` is the main checkout of the repo the worktree goes into.
+    Creating { branch: String, main: PathBuf },
+    /// Git's message. The agent stays, showing it, until it's closed.
+    Failed(String),
+}
+
 /// What every claude launch gets so its hooks reach this app.
 pub struct ClaudeLaunch {
     /// The `--settings` JSON with dispatcher's hooks.
@@ -111,6 +121,8 @@ pub struct App {
     dismissed_alerts: HashMap<ItemId, Instant>,
     /// Which of an agent's shells is expanded in its side column (agent → terminal).
     expanded_shells: HashMap<ItemId, ItemId>,
+    /// Agents waiting for their new worktree (or whose worktree failed).
+    worktree_setups: HashMap<ItemId, WorktreeSetup>,
     claude_launch: ClaudeLaunch,
     pub view: View,
     pub prompt: Option<Prompt>,
@@ -151,6 +163,7 @@ impl App {
             activities: HashMap::new(),
             dismissed_alerts: HashMap::new(),
             expanded_shells: HashMap::new(),
+            worktree_setups: HashMap::new(),
             claude_launch,
             view: View::Overview,
             prompt: None,
@@ -251,6 +264,7 @@ impl App {
                     activity.apply(&event, sent_at);
                 }
             }
+            AppEvent::WorktreeReady(agent, result) => self.worktree_ready(agent, result),
         }
     }
 
@@ -295,6 +309,10 @@ impl App {
         if let Some(child) = process.pty.take_child() {
             self.stopping.push(stop_in_background(child));
         }
+    }
+
+    pub fn worktree_setup(&self, agent: ItemId) -> Option<&WorktreeSetup> {
+        self.worktree_setups.get(&agent)
     }
 
     pub fn process_status(&self, item: ItemId) -> ProcessStatus {
@@ -993,7 +1011,7 @@ impl App {
     }
 
     fn create_agent(&mut self, form: &NewAgentForm) -> Result<()> {
-        let NewAgentStep::Name { cwd } = &form.step else {
+        let NewAgentStep::Name { cwd, .. } = &form.step else {
             bail!("pick the agent's folder first");
         };
         let typed_name = form.name.text().trim();
@@ -1002,16 +1020,93 @@ impl App {
         } else {
             typed_name.to_string()
         };
-        let agent = self.workspace.add_agent(&name, cwd);
-        if let Err(error) = self.start_process(agent) {
-            self.workspace.remove_agent(agent);
-            return Err(error);
-        }
+        let agent = match form.name_effect() {
+            NameEffect::Label | NameEffect::NotARepo => self.start_agent(&name, cwd)?,
+            NameEffect::ExistingWorktree { repo, worktree } => {
+                self.start_agent(&name, &repo.agent_cwd(worktree))?
+            }
+            NameEffect::NewWorktree { repo, branch } => {
+                self.add_agent_in_new_worktree(&name, cwd, repo, branch)?
+            }
+        };
         self.view = View::Agent {
             agent,
             focus: PaneFocus::Main,
         };
         Ok(())
+    }
+
+    /// Adds an agent and starts claude in `cwd`.
+    fn start_agent(&mut self, name: &str, cwd: &Path) -> Result<ItemId> {
+        let agent = self.workspace.add_agent(name, cwd);
+        if let Err(error) = self.start_process(agent) {
+            self.workspace.remove_agent(agent);
+            return Err(error);
+        }
+        Ok(agent)
+    }
+
+    /// Adds an agent at once, and creates its worktree in the background; claude
+    /// starts when `AppEvent::WorktreeReady` arrives. Until then the agent is in
+    /// the folder the user picked.
+    fn add_agent_in_new_worktree(
+        &mut self,
+        name: &str,
+        cwd: &Path,
+        repo: &RepoWorktrees,
+        branch: &str,
+    ) -> Result<ItemId> {
+        // Checked here, so a name that can't work keeps the prompt open with the
+        // reason instead of adding an agent that fails after the fetch.
+        let main = repo.main_checkout()?.to_path_buf();
+        let already_creating = self.worktree_setups.values().any(|setup| {
+            matches!(setup, WorktreeSetup::Creating { branch: pending, main: pending_main }
+                if pending == branch && *pending_main == main)
+        });
+        if already_creating {
+            bail!("a worktree for branch '{branch}' is still being created");
+        }
+        check_new_branch(repo, branch)?;
+        let agent = self.workspace.add_agent(name, cwd);
+        let app_events = self.app_events.clone();
+        let started =
+            create_worktree_in_background(repo.clone(), branch.to_string(), move |result| {
+                let _ = app_events.send(AppEvent::WorktreeReady(agent, result));
+            });
+        if let Err(error) = started {
+            self.workspace.remove_agent(agent);
+            return Err(error);
+        }
+        self.worktree_setups.insert(
+            agent,
+            WorktreeSetup::Creating {
+                branch: branch.to_string(),
+                main,
+            },
+        );
+        Ok(agent)
+    }
+
+    fn worktree_ready(&mut self, agent: ItemId, result: Result<PathBuf, String>) {
+        if self.workspace.agent(agent).is_none() {
+            log(format!(
+                "agent {agent} was closed while its worktree was created; nothing started"
+            ));
+            return;
+        }
+        match result {
+            Ok(cwd) => {
+                self.worktree_setups.remove(&agent);
+                self.workspace.set_agent_cwd(agent, &cwd);
+                if let Err(error) = self.start_process(agent) {
+                    self.notice = Some(format!("couldn't start claude: {error:#}"));
+                }
+            }
+            Err(error) => {
+                self.worktree_setups
+                    .insert(agent, WorktreeSetup::Failed(error));
+            }
+        }
     }
 
     fn create_terminal(&mut self, form: &NewTerminalForm) -> Result<()> {
@@ -1040,6 +1135,7 @@ impl App {
                 }
                 self.activities.remove(&agent);
                 self.dismissed_alerts.remove(&agent);
+                self.worktree_setups.remove(&agent);
                 self.workspace.remove_agent(agent);
                 if matches!(self.view, View::Agent { agent: shown, .. } if shown == agent) {
                     self.view = View::Overview;
@@ -1199,13 +1295,6 @@ fn wheel_action(mode: TermMode) -> WheelAction {
     } else {
         WheelAction::ScrollBack
     }
-}
-
-fn directory_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || "agent".to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
 }
 
 fn host_cell_pixels() -> Option<(u16, u16)> {

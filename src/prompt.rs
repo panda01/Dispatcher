@@ -1,14 +1,19 @@
 //! The one-line prompt bar: new agent, new terminal, link a terminal, and
 //! yes/no confirmations. Holds input state; the app acts on the outcome. The
 //! new-agent form also completes and checks its own folder, because it only
-//! moves on to the name step once that folder exists.
+//! moves on to the name step once that folder exists, and completes the name
+//! from the worktrees the folder's repo already has.
 
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::paths::{FolderMatches, matching_folders, resolve_directory};
+use anyhow::Result;
+
+use crate::logging::log;
+use crate::paths::{Matches, directory_name, matching_folders, resolve_directory};
 use crate::workspace::ItemId;
+use crate::worktree::{RepoWorktrees, repo_worktrees};
 
 /// A single-line text input with a cursor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,16 +98,42 @@ impl TextField {
 pub enum NewAgentStep {
     /// Typing the folder, with Tab completion.
     Folder,
-    /// Naming the agent; `cwd` is the checked folder.
-    Name { cwd: PathBuf },
+    /// Naming the agent; `cwd` is the checked folder. `repo` is `None` when the
+    /// folder isn't in a git repo; otherwise Tab completes its existing worktrees.
+    /// `git_problem` says why git couldn't tell (the folder then works as if it
+    /// were outside git, so a plain agent can still start there).
+    Name {
+        cwd: PathBuf,
+        repo: Option<RepoWorktrees>,
+        git_problem: Option<String>,
+    },
 }
 
-/// The folders the last Tab offered, and the one filled in while cycling.
+/// The matches the last Tab offered, and the one filled in while cycling.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FolderCompletion {
-    pub matches: FolderMatches,
+pub struct Completion {
+    pub matches: Matches,
     /// `None` until a further Tab picks one of several matches.
     pub selected: Option<usize>,
+}
+
+/// What the typed name does when the agent starts, checked in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameEffect<'a> {
+    /// Empty, or the folder's own name: a plain agent in the folder.
+    Label,
+    /// The branch of one of the repo's other worktrees: the agent works there.
+    ExistingWorktree {
+        repo: &'a RepoWorktrees,
+        worktree: &'a Path,
+    },
+    /// Any other name in a git repo: a new worktree on a new branch of that name.
+    NewWorktree {
+        repo: &'a RepoWorktrees,
+        branch: &'a str,
+    },
+    /// Any other name outside git: only the agent's label.
+    NotARepo,
 }
 
 #[derive(Clone, Debug)]
@@ -112,8 +143,8 @@ pub struct NewAgentForm {
     pub step: NewAgentStep,
     /// Relative folders are taken from here (where dispatcher was launched).
     pub base_dir: PathBuf,
-    /// Set while the bar lists the matches of a Tab.
-    pub completion: Option<FolderCompletion>,
+    /// Set while the bar lists the matches of a Tab in the current step.
+    pub completion: Option<Completion>,
 }
 
 impl NewAgentForm {
@@ -127,30 +158,61 @@ impl NewAgentForm {
         }
     }
 
+    pub fn name_effect(&self) -> NameEffect<'_> {
+        let NewAgentStep::Name { cwd, repo, .. } = &self.step else {
+            return NameEffect::Label;
+        };
+        let typed = self.name.text().trim();
+        if typed.is_empty() || typed == directory_name(cwd) {
+            return NameEffect::Label;
+        }
+        let Some(repo) = repo else {
+            return NameEffect::NotARepo;
+        };
+        if let Some(worktree) = repo.worktree_on_branch(typed) {
+            return NameEffect::ExistingWorktree {
+                repo,
+                worktree: &worktree.path,
+            };
+        }
+        // The folder is already on that branch, so the agent just works here.
+        if repo.own_branch.as_deref() == Some(typed) {
+            return NameEffect::Label;
+        }
+        NameEffect::NewWorktree {
+            repo,
+            branch: typed,
+        }
+    }
+
     fn handle_key(&mut self, key: &KeyEvent, error: &mut Option<String>) -> PromptOutcome {
         *error = None;
+        let backwards = key.code == KeyCode::BackTab;
         match self.step {
             NewAgentStep::Folder => match key.code {
                 KeyCode::Esc => return PromptOutcome::Cancelled,
                 KeyCode::Enter => {
                     self.completion = None;
-                    match resolve_directory(self.directory.text(), &self.base_dir) {
-                        Ok(cwd) => self.step = NewAgentStep::Name { cwd },
+                    match self.check_folder() {
+                        Ok(step) => self.step = step,
                         Err(problem) => *error = Some(format!("{problem:#}")),
                     }
                 }
-                KeyCode::Tab => self.complete_folder(false),
-                KeyCode::BackTab => self.complete_folder(true),
+                KeyCode::Tab | KeyCode::BackTab => self.complete_folder(backwards),
                 _ => {
                     self.completion = None;
                     self.directory.handle_key(key);
                 }
             },
             NewAgentStep::Name { .. } => match key.code {
-                KeyCode::Esc => self.step = NewAgentStep::Folder,
+                KeyCode::Esc => {
+                    self.completion = None;
+                    self.step = NewAgentStep::Folder;
+                }
                 KeyCode::Enter => return PromptOutcome::Submitted,
-                KeyCode::Tab | KeyCode::BackTab => {}
+                KeyCode::Tab | KeyCode::BackTab => self.complete_name(backwards),
                 _ => {
+                    self.completion = None;
                     self.name.handle_key(key);
                 }
             },
@@ -158,49 +220,116 @@ impl NewAgentForm {
         PromptOutcome::Editing
     }
 
-    /// Tab (Shift+Tab when `backwards`) in the folder field, as in zsh: one match
-    /// is filled in with a trailing `/`; several fill in their shared prefix and
-    /// are listed, and each further Tab fills in the next one.
+    /// The name step for the typed folder, once it exists; with the worktrees of
+    /// its repo when it's in one. When git fails, the step still opens, and
+    /// says why worktrees aren't offered.
+    fn check_folder(&self) -> Result<NewAgentStep> {
+        let cwd = resolve_directory(self.directory.text(), &self.base_dir)?;
+        let (repo, git_problem) = match repo_worktrees(&cwd) {
+            Ok(repo) => (repo, None),
+            Err(problem) => {
+                log(format!("no worktrees for {}: {problem:#}", cwd.display()));
+                (None, Some(format!("{problem:#}")))
+            }
+        };
+        Ok(NewAgentStep::Name {
+            cwd,
+            repo,
+            git_problem,
+        })
+    }
+
+    /// Tab in the folder field. A lone `~` becomes `~/`, as in zsh.
     fn complete_folder(&mut self, backwards: bool) {
-        if let Some(completion) = &mut self.completion
-            && completion.matches.names.len() > 1
-        {
-            let count = completion.matches.names.len();
-            let next = match (completion.selected, backwards) {
-                (None, false) => 0,
-                (None, true) => count - 1,
-                (Some(index), false) => (index + 1) % count,
-                (Some(index), true) => (index + count - 1) % count,
-            };
-            completion.selected = Some(next);
-            let picked = format!(
-                "{}{}/",
-                completion.matches.parent, completion.matches.names[next]
-            );
-            self.directory = TextField::with_text(&picked);
-            return;
-        }
-        if self.directory.text() == "~" {
+        let cycling = self
+            .completion
+            .as_ref()
+            .is_some_and(|completion| completion.matches.names.len() > 1);
+        if !cycling && self.directory.text() == "~" {
             self.directory = TextField::with_text("~/");
             self.completion = None;
             return;
         }
-        let matches = matching_folders(self.directory.text(), &self.base_dir);
-        match matches.names.as_slice() {
-            [only] => {
-                self.directory = TextField::with_text(&format!("{}{only}/", matches.parent));
-                self.completion = None;
+        let base_dir = &self.base_dir;
+        complete(
+            &mut self.directory,
+            &mut self.completion,
+            backwards,
+            "/",
+            |typed| matching_folders(typed, base_dir),
+        );
+    }
+
+    /// Tab in the name field goes through the repo's other worktrees, by branch.
+    /// Outside a git repo it does nothing.
+    fn complete_name(&mut self, backwards: bool) {
+        let NewAgentStep::Name {
+            repo: Some(repo), ..
+        } = &self.step
+        else {
+            return;
+        };
+        complete(
+            &mut self.name,
+            &mut self.completion,
+            backwards,
+            "",
+            |typed| Matches {
+                parent: String::new(),
+                names: repo
+                    .others
+                    .iter()
+                    .map(|worktree| worktree.branch.clone())
+                    .filter(|branch| branch.starts_with(typed))
+                    .collect(),
+            },
+        );
+    }
+}
+
+/// Tab (Shift+Tab when `backwards`) in `field`, as in zsh: one match is filled
+/// in, followed by `suffix`; several fill in their shared prefix and are listed,
+/// and each further Tab fills in the next one.
+fn complete(
+    field: &mut TextField,
+    completion: &mut Option<Completion>,
+    backwards: bool,
+    suffix: &str,
+    find_matches: impl FnOnce(&str) -> Matches,
+) {
+    if let Some(cycle) = completion
+        && cycle.matches.names.len() > 1
+    {
+        let count = cycle.matches.names.len();
+        let next = match (cycle.selected, backwards) {
+            (None, false) => 0,
+            (None, true) => count - 1,
+            (Some(index), false) => (index + 1) % count,
+            (Some(index), true) => (index + count - 1) % count,
+        };
+        cycle.selected = Some(next);
+        let picked = format!(
+            "{}{}{suffix}",
+            cycle.matches.parent, cycle.matches.names[next]
+        );
+        *field = TextField::with_text(&picked);
+        return;
+    }
+    let matches = find_matches(field.text());
+    match matches.names.as_slice() {
+        [only] => {
+            *field = TextField::with_text(&format!("{}{only}{suffix}", matches.parent));
+            *completion = None;
+        }
+        names => {
+            if !names.is_empty() {
+                let prefix = shared_prefix(names);
+                *field = TextField::with_text(&format!("{}{prefix}", matches.parent));
             }
-            names => {
-                if !names.is_empty() {
-                    let prefix = shared_prefix(names);
-                    self.directory = TextField::with_text(&format!("{}{prefix}", matches.parent));
-                }
-                self.completion = Some(FolderCompletion {
-                    matches,
-                    selected: None,
-                });
-            }
+            *completion = Some(Completion {
+                matches,
+                selected: None,
+            });
         }
     }
 }
@@ -370,13 +499,13 @@ impl Prompt {
     /// Bracketed paste into the focused text field.
     pub fn paste(&mut self, text: &str) {
         let field = match &mut self.kind {
-            PromptKind::NewAgent(form) => match form.step {
-                NewAgentStep::Folder => {
-                    form.completion = None;
-                    &mut form.directory
+            PromptKind::NewAgent(form) => {
+                form.completion = None;
+                match form.step {
+                    NewAgentStep::Folder => &mut form.directory,
+                    NewAgentStep::Name { .. } => &mut form.name,
                 }
-                NewAgentStep::Name { .. } => &mut form.name,
-            },
+            }
             PromptKind::NewTerminal(form) => match form.focus {
                 TerminalField::Command => &mut form.command,
                 TerminalField::Directory => &mut form.directory,
@@ -404,6 +533,7 @@ fn cycle_on_arrows(key: &KeyEvent, index: &mut usize, count: usize) {
 mod tests {
     use super::*;
     use crate::paths::test_tree::TempTree;
+    use crate::worktree::Worktree;
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -599,7 +729,14 @@ mod tests {
             PromptOutcome::Editing
         );
         let cwd = tree.root().join("alpha").canonicalize().unwrap();
-        assert_eq!(agent_form(&prompt).step, NewAgentStep::Name { cwd });
+        assert_eq!(
+            agent_form(&prompt).step,
+            NewAgentStep::Name {
+                cwd,
+                repo: None,
+                git_problem: None
+            }
+        );
         assert_eq!(
             prompt.handle_key(&press(KeyCode::Enter)),
             PromptOutcome::Submitted
@@ -639,5 +776,147 @@ mod tests {
         prompt.handle_key(&press(KeyCode::Enter));
         prompt.paste("web");
         assert_eq!(agent_form(&prompt).name.text(), "web");
+    }
+
+    #[test]
+    fn a_folder_git_fails_on_still_reaches_the_name_step_and_says_why() {
+        let tree = TempTree::new("prompt-broken-git", &["broken"], &[]);
+        std::fs::write(tree.root().join("broken/.git"), "garbage\n").unwrap();
+        let mut prompt = agent_prompt(&tree, "broken");
+        prompt.handle_key(&press(KeyCode::Enter));
+        assert_eq!(prompt.error, None);
+        let NewAgentStep::Name {
+            repo, git_problem, ..
+        } = &agent_form(&prompt).step
+        else {
+            panic!("still on the folder step");
+        };
+        assert_eq!(repo, &None);
+        assert!(
+            git_problem
+                .as_deref()
+                .unwrap()
+                .contains("invalid gitfile format")
+        );
+        type_text(&mut prompt, "api");
+        assert_eq!(agent_form(&prompt).name_effect(), NameEffect::NotARepo);
+    }
+
+    /// A repo at `/repo` whose other worktrees are on `branches`.
+    fn repo_with(branches: &[&str]) -> RepoWorktrees {
+        RepoWorktrees {
+            main: Some(PathBuf::from("/repo")),
+            prefix: PathBuf::new(),
+            own_branch: Some("master".to_string()),
+            others: branches
+                .iter()
+                .map(|branch| Worktree {
+                    branch: branch.to_string(),
+                    path: PathBuf::from(format!("/repo/.dispatcher/worktrees/{branch}")),
+                })
+                .collect(),
+        }
+    }
+
+    /// The new-agent prompt on its name step, for the folder `/repo`.
+    fn name_step_prompt(repo: Option<RepoWorktrees>) -> Prompt {
+        let mut form = NewAgentForm::new("/repo", Path::new("/"));
+        form.step = NewAgentStep::Name {
+            cwd: PathBuf::from("/repo"),
+            repo,
+            git_problem: None,
+        };
+        Prompt::new(PromptKind::NewAgent(form))
+    }
+
+    #[test]
+    fn tab_in_the_name_fills_in_the_only_matching_worktree() {
+        let mut prompt = name_step_prompt(Some(repo_with(&["api", "web"])));
+        type_text(&mut prompt, "w");
+        prompt.handle_key(&press(KeyCode::Tab));
+        assert_eq!(agent_form(&prompt).name.text(), "web");
+        assert_eq!(agent_form(&prompt).completion, None);
+    }
+
+    #[test]
+    fn tab_in_the_name_fills_the_shared_prefix_then_cycles_through_the_worktrees() {
+        let mut prompt = name_step_prompt(Some(repo_with(&["api", "app", "web"])));
+        type_text(&mut prompt, "a");
+        prompt.handle_key(&press(KeyCode::Tab));
+        let form = agent_form(&prompt);
+        assert_eq!(form.name.text(), "ap");
+        assert_eq!(
+            form.completion.as_ref().unwrap().matches.names,
+            ["api", "app"]
+        );
+        let back_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let steps = [
+            (press(KeyCode::Tab), "api"),
+            (press(KeyCode::Tab), "app"),
+            (press(KeyCode::Tab), "api"),
+            (back_tab, "app"),
+        ];
+        for (key, expected) in steps {
+            prompt.handle_key(&key);
+            assert_eq!(agent_form(&prompt).name.text(), expected);
+        }
+        // Any other key ends the cycle and edits the picked name.
+        type_text(&mut prompt, "s");
+        assert_eq!(agent_form(&prompt).name.text(), "apps");
+        assert_eq!(agent_form(&prompt).completion, None);
+    }
+
+    #[test]
+    fn tab_on_an_empty_name_lists_every_worktree() {
+        let mut prompt = name_step_prompt(Some(repo_with(&["api", "web"])));
+        prompt.handle_key(&press(KeyCode::Tab));
+        let form = agent_form(&prompt);
+        assert_eq!(form.name.text(), "");
+        assert_eq!(
+            form.completion.as_ref().unwrap().matches.names,
+            ["api", "web"]
+        );
+        // A repo with no other worktrees lists none, so the bar can say so.
+        let mut prompt = name_step_prompt(Some(repo_with(&[])));
+        prompt.handle_key(&press(KeyCode::Tab));
+        let completion = agent_form(&prompt).completion.as_ref().unwrap();
+        assert!(completion.matches.names.is_empty());
+    }
+
+    #[test]
+    fn tab_in_the_name_outside_a_repo_does_nothing() {
+        let mut prompt = name_step_prompt(None);
+        type_text(&mut prompt, "api");
+        prompt.handle_key(&press(KeyCode::Tab));
+        assert_eq!(agent_form(&prompt).name.text(), "api");
+        assert_eq!(agent_form(&prompt).completion, None);
+    }
+
+    #[test]
+    fn the_typed_name_decides_whether_the_agent_gets_a_worktree() {
+        let repo = repo_with(&["web"]);
+        let effect_of = |repo: Option<&RepoWorktrees>, typed: &str| {
+            let mut prompt = name_step_prompt(repo.cloned());
+            type_text(&mut prompt, typed);
+            match agent_form(&prompt).name_effect() {
+                NameEffect::Label => "label".to_string(),
+                NameEffect::ExistingWorktree { worktree, .. } => {
+                    format!("existing {}", worktree.display())
+                }
+                NameEffect::NewWorktree { branch, .. } => format!("new {branch}"),
+                NameEffect::NotARepo => "not a repo".to_string(),
+            }
+        };
+        assert_eq!(effect_of(Some(&repo), ""), "label");
+        assert_eq!(effect_of(Some(&repo), "repo"), "label");
+        assert_eq!(
+            effect_of(Some(&repo), " web "),
+            "existing /repo/.dispatcher/worktrees/web"
+        );
+        assert_eq!(effect_of(Some(&repo), "api"), "new api");
+        // The folder's own branch: it's already checked out here.
+        assert_eq!(effect_of(Some(&repo), "master"), "label");
+        assert_eq!(effect_of(None, "repo"), "label");
+        assert_eq!(effect_of(None, "api"), "not a repo");
     }
 }

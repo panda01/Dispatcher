@@ -4,6 +4,129 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-11-29 19:31 EST: Worktree agents: four code-review fixes
+
+**Request.** Your review stop hook ran `/code-review` on the worktree change. It reported 4 important findings and 7 nits. The important ones are fixed and verified here; the nits are listed in `TODO.md`.
+
+**1. A git failure blocked the folder** (`src/prompt.rs`, `src/ui/bars.rs`).
+- **Cause.** Any error from `git worktree list` other than "not a git repository" (git missing, "dubious ownership", a broken `.git`) kept the prompt on the folder step, so not even a plain agent could start there.
+- **Fix.** The name step now opens with `repo: None` and a `git_problem`. The bar shows `✕ git failed, name only: <git's message>` in the error color, and the problem is logged. It's still loud, but it no longer blocks.
+
+**2. Some clones had no `origin/<default>` to start from** (`src/worktree.rs`).
+- **Cause, single-branch clones.** In a single-branch clone, `git fetch origin master` only writes `FETCH_HEAD`, so `git worktree add … origin/master` failed with "invalid reference".
+- **Fix.** The fetch now names its destination: `+refs/heads/<b>:refs/remotes/origin/<b>`.
+- **Cause, bare main worktree.** When the repo's main worktree is bare, `main` was the bare git folder, so `.dispatcher/` would have landed inside it.
+- **Fix.** `RepoWorktrees::main` is now an `Option`, and `main_checkout()` refuses with "this repo's main worktree is bare, so there's no checkout to put .dispatcher/ in".
+
+**3. A bad branch name failed only after the agent was added** (`src/worktree.rs`, `src/app.rs`).
+- **Fix.** The new `check_new_branch` runs `check-ref-format` before the agent is added. It's local and takes a few ms. A name like `fix login` now keeps the prompt open with "'fix login' can't be a branch name".
+
+**4. Existing branches were offered as new ones** (`src/worktree.rs`, `src/prompt.rs`, `src/app.rs`).
+- **The folder's own branch** (e.g. `master` in the main checkout) is now a plain label: the agent works in the folder, which is already on it. `RepoWorktrees::own_branch` comes from the same `git worktree list`.
+- **A local branch with no worktree** is refused before anything starts, via `rev-parse --verify refs/heads/<b>` in `check_new_branch`: "branch 'X' already exists but has no worktree; pick another name". This keeps the plan's "refuse an existing branch", only earlier. Checking that branch out into a worktree would be the other option.
+- **A branch still being set up** for the same repo is refused: "a worktree for branch 'X' is still being created". `WorktreeSetup::Creating` now records the repo's main checkout for this.
+
+**Verified end to end** (same rig as the entry below; `setup_rig.sh` gained the extra repos below).
+
+| Repo | Check | Result |
+|---|---|---|
+| `broken`, a folder with a garbage `.git` | Enter on the folder | The name step opens with `✕ git failed, name only: … invalid gitfile format …`, and `api` starts as a plain agent there. |
+| `demo-single`, a `--single-branch -b dev` clone without `origin/master` | New worktree `api` | Created, at the seed's `master`. |
+| `bare-wt`, a worktree of the bare `bare.git` | A new name | The prompt stays open with the bare-repo message, and no agent is added. |
+| `demo` | `fix login`, then `lonely` (a branch with no worktree) | The prompt stays open with each reason, and no agent is added. |
+| `demo` | `master` | A plain agent in `demo`. |
+| `demo` | A second `dup` while the first (fetch slowed to 5 s) is still being set up | Refused with "still being created", and the first `dup` finishes. |
+
+**Tests** (110, up from 106):
+- the single-branch clone (it fails with "invalid reference: origin/master" when the old fetch is put back);
+- a bare main worktree;
+- a git failure that is an error, not "outside git";
+- a broken `.git` that still reaches the name step, with its reason;
+- the folder's own branch as a label;
+- `check_new_branch` refusing a bad name and an existing branch.
+
+---
+
+## 2026-11-29 19:17 EST: A different agent name puts the agent in a git worktree
+
+**Request.** "After you choose a folder the name should be a worktree if it is different from the folder name", and the worktree should be real for both git and claude. Four plan reviews then settled the rest:
+- nothing is pushed: the branch stays local;
+- Tab in the name field goes through the repo's existing worktrees, and picking one reuses it;
+- the worktrees live in `<repo>/.dispatcher/worktrees/<name>`, and git ignores that folder automatically.
+
+**What the name means now** (`NewAgentForm::name_effect` in `src/prompt.rs`, used by both the prompt hint and `App::create_agent`):
+1. **Empty, or the folder's own name:** a plain agent in the folder, as before.
+2. **The branch of one of the repo's other worktrees:** the agent opens in that worktree at once. The hint says `⎇ existing worktree`.
+3. **Any other name in a git repo:** a new worktree on a new branch of exactly that name. The hint says `⎇ new worktree + branch <name>`.
+4. **Any other name outside git:** just the label. The hint says `not a git repo: name only`.
+
+The agent keeps the subfolder you picked inside the worktree, when that subfolder exists there.
+
+**How a new worktree is made** (new `src/worktree.rs`).
+- The agent appears at once with `○ SETTING UP`, and the work runs on a background thread, because the fetch can take seconds. When it's done, `AppEvent::WorktreeReady` moves the agent's cwd to the worktree and starts claude there.
+- The steps:
+  1. `check-ref-format`, so a bad name gets a clear message.
+  2. Find origin's default branch: `origin/HEAD`, or `ls-remote --symref` when that ref is unset, as in repos that weren't cloned.
+  3. `git fetch origin <default>`.
+  4. Write `.dispatcher/.gitignore`.
+  5. `git worktree add --no-track -b <name> <main>/.dispatcher/worktrees/<name> origin/<default>`.
+- A failure shows git's own message in the agent's pane (`✕ WORKTREE FAILED`) and goes to the log.
+- Closing the agent keeps its worktree and branch. If the agent is closed before its worktree is ready, claude never starts.
+
+**Why these choices.**
+- **Not `claude --worktree`.** Its branch would be named `worktree-<name>`. It asks "keep or remove?" when a named session ends, which would get in the way of close and quit. And dispatcher couldn't know the path in advance.
+- **`.dispatcher/worktrees/`, not `.claude/worktrees/`.** Claude Code's docs say its automatic cleanup leaves "a worktree created with `git worktree add` outside `.claude/worktrees/`" in place. Inside that folder it wasn't clear which worktrees the cleanup could delete. This also made a `git worktree lock` unnecessary (it was considered in the v4 plan, then dropped).
+- **A `.gitignore` of `*` inside `.dispatcher/`.** It ignores the whole folder, itself included, in every clone, with no edit to the tracked `.gitignore` and nothing to commit. Ruff and pytest use the same trick for their caches. Without it, the main checkout would show the folder as untracked, and `git add -A` there would add each worktree as an embedded repo. An existing file there is left alone.
+- **Git is kept off the terminal.** Every git call (`run_git`) runs with stdin closed, `GIT_TERMINAL_PROMPT=0` and `LC_ALL=C`, in its own session (`setsid` in `pre_exec`). Otherwise an ssh passphrase or host-key prompt could open dispatcher's tty, eat keys and draw over the UI.
+- **Shared Tab code.** The folder field's Tab code became one routine, `complete` in `src/prompt.rs`, which both steps use. `FolderMatches`/`FolderCompletion` became `Matches`/`Completion`, and `write_folder_matches` became `write_matches`.
+
+**Verified end to end first.**
+- **Rig:** test tmux `-L dtest`, 160×48 (330 wide for the prompt checks, because of the long scratchpad path), clean env, release build.
+- **Repos:** all throwaways in the session scratchpad, built by `scripts/setup_rig.sh` there:
+  - `seed`, a repo with one commit;
+  - `remote.git`, a bare clone of `seed`, acting as origin;
+  - `demo`, cloned from it, plus a sibling worktree on `feature-x` and a detached one;
+  - `demo-noheads`, with `origin/HEAD` deleted;
+  - `plain`, a folder outside git.
+- **Nothing ran against this repo or GitHub.**
+
+| Check | Result |
+|---|---|
+| `demo` → name `api` | `⎇ new worktree + branch api` → `SETTING UP` → claude in `.dispatcher/worktrees/api`. The branch starts at `origin/master` with no upstream, and the origin has no `api` branch. `.dispatcher/.gitignore` holds `*`. The main checkout's `git status --porcelain` and `git add -A --dry-run` are empty. |
+| claude and a linked terminal | A tiny claude turn printed the worktree path and `api`. A linked command terminal defaulted to the worktree and printed `api`. |
+| Tab on an empty name in `demo` | Lists `api  feature-x`, not the detached worktree or `demo` itself. Tab and Shift+Tab cycle them. `f` then Tab gives `feature-x` and `⎇ existing worktree`. Enter opens the agent there in under 0.1 s, with no new worktree. |
+| `api` typed while `api` is open | Opens the same worktree as `api-2`. Closing both and creating `api` again reuses it. |
+| From `demo-feature` itself | Tab offers `api  master`. |
+| The folder's name, or an empty name | Plain agents `demo` and `demo-2`, with no worktree or branch. |
+| `plain` | Tab does nothing. A different name shows `not a git repo: name only` and gives a plain agent. |
+| `demo-noheads` | `ls-remote` found `master`. A hand-edited `.dispatcher/.gitignore` was kept, and `origin/HEAD` is still unset. |
+| Failures | Each shows its message in the pane: `fix login` → "can't be a branch name"; origin at a missing path → git's fetch error; an existing branch `lonely` → "a branch named 'lonely' already exists". |
+| Closed while setting up (fetch slowed to 8 s via `remote.origin.uploadpack`) | No confirmation. The worktree finished, claude never started, and the log says so. |
+| A fake `core.sshCommand` that writes a prompt to `/dev/tty` and reads from it | It got "Device not configured", nothing reached the screen, and the fetch failed at once with git's message. |
+| Timing, key to screen | Folder Enter → name step 22–37 ms (`git worktree list` is 8–15 ms of that). Name Enter → agent view 17–23 ms. Worktree ready 68–95 ms with a local origin. |
+
+- **Found and fixed during e2e:** the agent's cwd ended in `/` (`…/api/`), because joining an empty subfolder adds one. Its test compares the text, since `Path` equality ignores a trailing `/`; it fails without the fix.
+- **Tokens:** one tiny claude turn, plus one turn your review-before-stop hook started in that test agent. Claude ended it without doing a review.
+
+**Tests** (106, up from 93):
+- `src/worktree.rs`, on temp repos with a local bare origin and commits that skip your identity, signing and hooks:
+  - a new branch from `origin/master` with no upstream, and nothing pushed;
+  - the self-ignoring folder, and an edited `.gitignore` that is kept;
+  - the `ls-remote` fallback;
+  - no origin;
+  - a bad name and an existing branch;
+  - a folder outside git;
+  - parsing `git worktree list --porcelain` (bare, detached, locked and missing entries, nested worktrees, the subfolder);
+  - the agent's starting folder.
+- `src/prompt.rs`:
+  - Tab in the name fills a single match, fills the shared prefix and cycles, and lists everything on an empty name;
+  - Tab does nothing outside git;
+  - `name_effect` for each case.
+
+**Tools:** Rust (std `Command`, `libc::setsid`), git, tmux, and a claude-code-guide agent that read the Claude Code docs on worktrees and their cleanup.
+
+---
+
 ## 2026-11-29 13:24 EST: Whole-repo code review: six fixes for wrong statuses, crashes and orphaned processes
 
 **Request.** "Can we do a code-review on the whole repo?" `/code-review` reported 15 findings, 4 of them important. Your review stop hook says to fix the important ones, verify them, and list the rest. In the plan review you also asked for two more to be fixed: closing an agent then quitting at once, and SIGHUP/SIGTERM. Both can leave claude running with no dispatcher.

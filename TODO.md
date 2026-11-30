@@ -58,6 +58,11 @@ What's done and what's left. Details and reasons for each change are in `AI_JOUR
   - after a crash, no frame lands on your shell, and a crash on a background thread quits instead of running on invisibly;
   - closing or restarting a process, then quitting at once, no longer orphans it;
   - SIGHUP (closing the iTerm2 tab) and SIGTERM go through the normal shutdown.
+- [x] **A different agent name makes a git worktree** (2026-11-29). A name other than the folder's own gives:
+  - the repo's existing worktree on that branch, offered by Tab in the name field;
+  - or a new local branch and worktree in `<repo>/.dispatcher/worktrees/<name>`, started from origin's default branch. Nothing is pushed.
+
+  `.dispatcher/` ignores itself through its own `.gitignore`. Closing an agent keeps its worktree; remove it yourself with `git worktree remove <path>`.
 - [x] **Your `~/.zshrc`** skips the tmux picker inside dispatcher.
 - [x] **`git init` and first commits** (done by you).
 
@@ -108,6 +113,7 @@ If rich web panes inside dispatcher become important, that's the case for the de
   - plain shells start fresh;
   - terminals with a command come back **stopped**, with restart one key away.
 - [ ] A corrupt state file stops startup with its path and the parse error. Never overwrite it silently.
+- [ ] Agents in a worktree resume from their worktree path (their saved cwd), so `claude --resume` finds the session there.
 
 ## 3. Milestone 5: overview tiles
 - [ ] Replace the agent list with the canvas's tile grid (3×2 at the design size, reflowing with the number of agents).
@@ -134,6 +140,15 @@ If rich web panes inside dispatcher become important, that's the case for the de
   - Ctrl+B: zsh's back-one-character.
 
   Middle ground: plain Ctrl for N, T and B, keep Ctrl+Shift+W for close.
+
+## Worktree code-review nits (2026-11-29, not fixed yet)
+- [ ] **Name-step order.** The folder-name Label rule runs before the existing-worktree lookup. If another worktree's branch has the same name as the current folder, Tab offers it, but Enter starts a plain agent in the current folder.
+- [ ] **claude failing to start after the worktree is ready** leaves a NOT RUNNING agent that nothing can start again. Enter only restarts exited processes, and the notice clears on the next key. Keep the error on the agent, and let Enter start a NotStarted one.
+- [ ] **During setup the agent's cwd is the picked folder.** A terminal opened next to it in that window stays in the main checkout. The worktree path is known up front, so use it.
+- [ ] **Quit doesn't count worktrees being created.** It quits without asking, and git can die partway; if that happens after `-b`, retrying the name fails with "already exists".
+- [ ] **`check-ref-format` errors.** Every failure becomes "'X' can't be a branch name", even when git couldn't run (e.g. a moved main checkout).
+- [ ] **DRY:** `agent_badge` now builds the same plain `AgentBadge` three times. Extract a constructor.
+- [ ] **`git worktree list` and `canonicalize` of each worktree run on the key thread.** A worktree on a slow or auto-mounted volume would stall the UI.
 
 ## Smaller code-review findings (2026-11-29, not fixed yet)
 - [ ] **Slow-key log:** any output from the program counts as a key's answer, so lag while claude streams can be missed. Count only a cursor move, or a change to the character under the cursor.

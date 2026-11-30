@@ -16,6 +16,7 @@ mod spawn_spec;
 mod terminal_view;
 mod ui;
 mod workspace;
+mod worktree;
 
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};

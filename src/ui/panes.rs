@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 use super::layout::{pane_areas, side_stack};
 use super::status::{FOLLOW_UP_TAG, agent_badge};
 use super::{FrameRecord, PaneRegion, RowWriter, text_width, theme};
-use crate::app::{App, Command, PaneFocus, ProcessStatus};
+use crate::app::{App, Command, PaneFocus, ProcessStatus, WorktreeSetup};
 use crate::paths::display_path;
 use crate::terminal_view::{render_terminal, render_terminal_tail};
 use crate::ui::format::compact_duration;
@@ -204,7 +204,7 @@ fn draw_process(
 ) {
     record.panes.push(PaneRegion { area, item });
     let Some(process) = app.processes.get(&item) else {
-        RowWriter::new(buf, area).text(" not running · ⌃⇧W close", theme::muted());
+        draw_not_running(app, item, area, buf);
         return;
     };
     let cursor = render_terminal(&process.pty.lock_screen(), area, buf);
@@ -225,6 +225,40 @@ fn draw_process(
         }
         None if focused => record.cursor = cursor,
         None => {}
+    }
+}
+
+/// What a pane without a process shows: the agent's worktree being created,
+/// why creating it failed (git's message, one line per row), or just that
+/// nothing is running.
+fn draw_not_running(app: &App, item: ItemId, area: Rect, buf: &mut Buffer) {
+    let lines: Vec<(String, Style)> = match app.worktree_setup(item) {
+        Some(WorktreeSetup::Creating { branch, .. }) => vec![(
+            format!(" creating worktree for branch {branch} from origin's default branch…"),
+            theme::muted(),
+        )],
+        Some(WorktreeSetup::Failed(error)) => {
+            let mut lines = vec![(" couldn't create the worktree:".to_string(), theme::error())];
+            lines.extend(
+                error
+                    .lines()
+                    .map(|line| (format!("   {line}"), theme::error())),
+            );
+            lines.push((" ⌃⇧W close".to_string(), theme::muted()));
+            lines
+        }
+        None => vec![(" not running · ⌃⇧W close".to_string(), theme::muted())],
+    };
+    for ((text, style), y) in lines.iter().zip(area.y..area.y + area.height) {
+        RowWriter::new(
+            buf,
+            Rect {
+                y,
+                height: 1,
+                ..area
+            },
+        )
+        .text(text, *style);
     }
 }
 

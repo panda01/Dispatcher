@@ -5,7 +5,7 @@ use ratatui::style::Style;
 use super::format::compact_duration;
 use super::theme;
 use crate::agent_status::AgentStatus;
-use crate::app::{App, ProcessStatus};
+use crate::app::{App, ProcessStatus, WorktreeSetup};
 use crate::workspace::ItemId;
 
 pub struct AgentBadge {
@@ -36,6 +36,20 @@ impl AgentBadge {
 }
 
 pub fn agent_badge(app: &App, agent: ItemId) -> AgentBadge {
+    if let Some(setup) = app.worktree_setup(agent) {
+        let (glyph, label, style) = match setup {
+            WorktreeSetup::Creating { .. } => ("○", "SETTING UP", theme::muted()),
+            WorktreeSetup::Failed(_) => ("✕", "WORKTREE FAILED", theme::error()),
+        };
+        return AgentBadge {
+            glyph,
+            label: label.to_string(),
+            elapsed: None,
+            style,
+            needs_input: false,
+            follow_up: None,
+        };
+    }
     if let ProcessStatus::Exited { code, .. } = app.process_status(agent) {
         let label = match code {
             Some(0) => "EXITED".to_string(),

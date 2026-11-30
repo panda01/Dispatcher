@@ -9,7 +9,9 @@ use super::status::agent_badge;
 use super::{FrameRecord, RowWriter, text_width, theme};
 use crate::app::{App, Command, PaneFocus, ProcessStatus, View};
 use crate::paths::display_path;
-use crate::prompt::{FolderCompletion, NewAgentStep, Prompt, PromptKind, TerminalField, TextField};
+use crate::prompt::{
+    Completion, NameEffect, NewAgentStep, Prompt, PromptKind, TerminalField, TextField,
+};
 use crate::terminal_view::CursorPlacement;
 
 pub fn draw_tab_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameRecord) {
@@ -222,11 +224,15 @@ pub fn draw_prompt_bar(
                         // Leave room for the hints, which are drawn last.
                         let room_end = (area.x + area.width)
                             .saturating_sub(text_width(FOLDER_STEP_HINTS) + 1 + HINT_GAP);
-                        write_folder_matches(&mut row, completion, room_end);
+                        write_matches(&mut row, completion, "no matching folders", room_end);
                     }
                     FOLDER_STEP_HINTS
                 }
-                NewAgentStep::Name { cwd } => {
+                NewAgentStep::Name {
+                    cwd,
+                    repo,
+                    git_problem,
+                } => {
                     row.text("in ", label(false));
                     row.text(&display_path(cwd), base.patch(theme::text()));
                     row.text("    ", base);
@@ -234,7 +240,29 @@ pub fn draw_prompt_bar(
                     // The placeholder is the name the agent will get if this stays empty.
                     let default_name = app.default_agent_name(cwd);
                     write_field(&mut row, &form.name, true, &default_name, &mut cursor);
-                    "enter start · esc back"
+                    let hints = if repo.is_some() {
+                        REPO_NAME_STEP_HINTS
+                    } else {
+                        NAME_STEP_HINTS
+                    };
+                    row.text("    ", base);
+                    match (&form.completion, git_problem) {
+                        (Some(completion), _) => {
+                            let room_end = (area.x + area.width)
+                                .saturating_sub(text_width(hints) + 1 + HINT_GAP);
+                            write_matches(&mut row, completion, "no other worktrees", room_end);
+                        }
+                        // Said whatever the name, so it's clear why no worktree will be made.
+                        (None, Some(problem)) => {
+                            let first_line = problem.lines().next().unwrap_or_default();
+                            row.text(
+                                &format!("✕ git failed, name only: {first_line}"),
+                                base.patch(theme::error()),
+                            );
+                        }
+                        (None, None) => write_name_effect(&mut row, form.name_effect()),
+                    }
+                    hints
                 }
             }
         }
@@ -315,19 +343,42 @@ pub fn draw_prompt_bar(
 }
 
 const FOLDER_STEP_HINTS: &str = "tab complete · enter next · esc cancel";
+const NAME_STEP_HINTS: &str = "enter start · esc back";
+const REPO_NAME_STEP_HINTS: &str = "tab worktrees · enter start · esc back";
 /// Columns kept free between the folder matches and the hints.
 const HINT_GAP: u16 = 2;
 /// Room kept for the `  +N` count of matches that don't fit.
 const MORE_MATCHES_WIDTH: u16 = 6;
 const MATCH_SEPARATOR: &str = "  ";
 
-/// Lists the folders a Tab offered, up to column `room_end`. The selected one is
-/// highlighted and always shown; `+N` counts the ones that don't fit.
-fn write_folder_matches(row: &mut RowWriter, completion: &FolderCompletion, room_end: u16) {
+/// What the typed name will do, after the name field. A plain label says nothing.
+fn write_name_effect(row: &mut RowWriter, effect: NameEffect) {
+    let base = theme::panel();
+    match effect {
+        NameEffect::Label => {}
+        NameEffect::ExistingWorktree { .. } => {
+            row.text("⎇ existing worktree", base.patch(theme::working()));
+        }
+        NameEffect::NewWorktree { branch, .. } => {
+            row.text(
+                &format!("⎇ new worktree + branch {branch}"),
+                base.patch(theme::working()),
+            );
+        }
+        NameEffect::NotARepo => {
+            row.text("not a git repo: name only", base.patch(theme::muted()));
+        }
+    }
+}
+
+/// Lists the matches a Tab offered (folders or worktrees), up to column
+/// `room_end`. The selected one is highlighted and always shown; `+N` counts the
+/// ones that don't fit. `none_text` is shown when there are none.
+fn write_matches(row: &mut RowWriter, completion: &Completion, none_text: &str, room_end: u16) {
     let base = theme::panel();
     let names = &completion.matches.names;
     if names.is_empty() {
-        row.text("no matching folders", base.patch(theme::muted()));
+        row.text(none_text, base.patch(theme::muted()));
         return;
     }
     let room = room_end.saturating_sub(row.x());

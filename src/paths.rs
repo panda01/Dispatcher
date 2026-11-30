@@ -43,19 +43,21 @@ fn expand_input(input: &str, base: &Path) -> Result<PathBuf> {
     })
 }
 
-/// What Tab can complete a typed folder path to.
+/// What Tab can complete typed text to: folders in the folder field, existing
+/// worktrees in the name field.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FolderMatches {
-    /// The typed text up to and including its last `/`, exactly as typed.
+pub struct Matches {
+    /// The typed text that stays as it is: for a folder, up to and including its
+    /// last `/`; empty for a name.
     pub parent: String,
-    /// Sorted names of the folders in `parent` that start with the rest of the text.
+    /// Sorted names that start with the rest of the text.
     pub names: Vec<String>,
 }
 
 /// The folders the last part of `input` could be completed to. Hidden folders
 /// only match when that part starts with `.`; symlinks to folders count.
 /// An unreadable parent gives no names.
-pub fn matching_folders(input: &str, base: &Path) -> FolderMatches {
+pub fn matching_folders(input: &str, base: &Path) -> Matches {
     let split_at = input.rfind('/').map_or(0, |index| index + 1);
     let (parent, partial) = input.split_at(split_at);
     let names = expand_input(parent, base)
@@ -76,7 +78,7 @@ pub fn matching_folders(input: &str, base: &Path) -> FolderMatches {
             names
         })
         .unwrap_or_default();
-    FolderMatches {
+    Matches {
         parent: parent.to_string(),
         names,
     }
@@ -90,6 +92,14 @@ fn is_folder(entry: &std::fs::DirEntry) -> bool {
         Ok(kind) => kind.is_dir(),
         Err(_) => false,
     }
+}
+
+/// The last part of a folder's path, as an agent's default name.
+pub fn directory_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "agent".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// A path as people write it: the home directory shown as `~`.
@@ -181,7 +191,7 @@ mod tests {
         assert_eq!(display_path(Path::new("/tmp")), "/tmp");
     }
 
-    fn names(matches: &FolderMatches) -> Vec<&str> {
+    fn names(matches: &Matches) -> Vec<&str> {
         matches.names.iter().map(String::as_str).collect()
     }
 

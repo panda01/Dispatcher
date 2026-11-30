@@ -93,6 +93,13 @@ impl Workspace {
         self.agents.iter().find(|agent| agent.id == id)
     }
 
+    /// Moves an agent to the folder it works in, once that exists (a new worktree).
+    pub fn set_agent_cwd(&mut self, id: ItemId, cwd: &Path) {
+        if let Some(agent) = self.agents.iter_mut().find(|agent| agent.id == id) {
+            agent.cwd = cwd.to_path_buf();
+        }
+    }
+
     pub fn terminal(&self, id: ItemId) -> Option<&Terminal> {
         self.terminals.iter().find(|terminal| terminal.id == id)
     }
