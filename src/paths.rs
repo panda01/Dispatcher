@@ -7,6 +7,11 @@ pub fn config_dir() -> Result<PathBuf> {
     Ok(home_dir()?.join(".config").join("dispatcher"))
 }
 
+/// `~/.dispatcher/projects.json`: the repos agents have been started in.
+pub fn projects_file() -> Result<PathBuf> {
+    Ok(home_dir()?.join(".dispatcher").join("projects.json"))
+}
+
 fn home_dir() -> Result<PathBuf> {
     std::env::home_dir().context("HOME is not set, so dispatcher has nowhere to keep its files")
 }

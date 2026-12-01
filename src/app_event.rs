@@ -7,6 +7,7 @@ use alacritty_terminal::vte::ansi::Rgb;
 
 use crate::agent_status::HookEvent;
 use crate::frame_writer::FrameWritten;
+use crate::projects::ProjectListing;
 use crate::workspace::ItemId;
 
 pub type SessionId = u64;
@@ -47,6 +48,11 @@ pub enum AppEvent {
     /// The new worktree for this agent is ready (the folder claude starts in),
     /// or creating it failed (git's message).
     WorktreeReady(ItemId, Result<PathBuf, String>),
+    /// Every project's worktrees, listed by the refresh numbered here (older
+    /// refreshes that finish late are dropped).
+    ProjectsListed(u64, Vec<ProjectListing>),
+    /// `git worktree remove` finished for this folder, or failed (git's message).
+    WorktreeRemoved(PathBuf, Result<(), String>),
     /// The program put text on the clipboard (OSC 52), as claude does when it copies.
     CopyToClipboard(SessionId, String),
     /// Putting text on the clipboard failed; why.

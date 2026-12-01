@@ -266,6 +266,44 @@ pub fn create_worktree_in_background(
     Ok(())
 }
 
+/// Deletes the worktree folder `path` of the repo whose main checkout is
+/// `main`. The branch stays. Without `--force`, so git refuses (and says why)
+/// when the folder has changes that aren't committed.
+pub fn remove_worktree(main: &Path, path: &Path) -> Result<()> {
+    run_git(
+        main,
+        &[
+            OsStr::new("worktree"),
+            OsStr::new("remove"),
+            path.as_os_str(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Runs `remove_worktree` on its own thread (deleting a big folder can take a
+/// while) and hands git's message on failure to `on_done`.
+pub fn remove_worktree_in_background(
+    main: PathBuf,
+    path: PathBuf,
+    on_done: impl FnOnce(Result<(), String>) + Send + 'static,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name("remove worktree".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let result = remove_worktree(&main, &path).map_err(|error| format!("{error:#}"));
+            log(format!(
+                "removing worktree {} after {} ms: {result:?}",
+                path.display(),
+                started.elapsed().as_millis()
+            ));
+            on_done(result);
+        })
+        .context("couldn't start a thread to remove the worktree")?;
+    Ok(())
+}
+
 /// The branch `origin/HEAD` points at. That ref is only set when the repo was
 /// cloned, so without it origin itself is asked.
 fn origin_default_branch(main: &Path) -> Result<String> {
@@ -394,6 +432,39 @@ mod tests {
             .map(|worktree| worktree.branch)
             .collect();
         assert_eq!(branches, ["api"]);
+    }
+
+    #[test]
+    fn removing_a_worktree_deletes_its_folder_and_keeps_its_branch() {
+        let tree = TempTree::new("wt-remove", &[], &[]);
+        let main = cloned_repo(&tree);
+        let path = create_worktree(&worktrees_of(&main), "api").unwrap();
+        remove_worktree(&main, &path).unwrap();
+        assert!(!path.exists());
+        assert!(worktrees_of(&main).others.is_empty());
+        assert!(
+            run_git(
+                &main,
+                &["rev-parse", "--verify", "--quiet", "refs/heads/api"]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_worktree_with_uncommitted_files_is_refused_with_gits_message() {
+        let tree = TempTree::new("wt-remove-dirty", &[], &[]);
+        let main = cloned_repo(&tree);
+        let path = create_worktree(&worktrees_of(&main), "api").unwrap();
+        std::fs::write(path.join("notes.txt"), "keep me\n").unwrap();
+        let error = remove_worktree(&main, &path).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("contains modified or untracked files"),
+            "{error:#}"
+        );
+        assert!(path.join("notes.txt").exists());
     }
 
     #[test]

@@ -62,12 +62,31 @@ What's done and what's left. Details and reasons for each change are in `AI_JOUR
   - the repo's existing worktree on that branch, offered by Tab in the name field;
   - or a new local branch and worktree in `<repo>/.dispatcher/worktrees/<name>`, started from origin's default branch. Nothing is pushed.
 
-  `.dispatcher/` ignores itself through its own `.gitignore`. Closing an agent keeps its worktree; remove it yourself with `git worktree remove <path>`.
+  `.dispatcher/` ignores itself through its own `.gitignore`. Closing an agent keeps its worktree; reopen or remove it from PROJECTS in the overview.
 - [x] **Click-drag copies, as in tmux** (2026-11-30):
   - in shells, dispatcher highlights the drag and copies on release. The highlight stays until your next click, key or paste. Double-click copies a word, triple-click a line;
   - programs that asked for the mouse (claude fullscreen, vim with `mouse=a`) get the press, drag and release, and select for themselves;
   - their OSC 52 copies reach the macOS clipboard through pbcopy.
 - [x] **New agents start in the launch folder** (2026-11-30), not the selected agent's folder or worktree. New terminals still start next to the current agent.
+- [x] **Projects** (2026-11-30). Every repo an agent is started in is remembered in `~/.dispatcher/projects.json`. The overview's PROJECTS section lists each one with its worktrees indented:
+  - Enter starts a fresh claude there, or shows the agent already there;
+  - `x` removes a worktree's folder and keeps its branch.
+
+  Follow-ups not built yet: forgetting a project from the list, and refreshing worktrees made outside dispatcher while it runs (they show after a relaunch).
+
+  Code-review nits, not fixed (2026-11-30):
+  - ~~Two dispatcher instances can overwrite each other's `projects.json`~~ fixed 2026-12-01 with a lock.
+  - An agent in a detached-HEAD worktree counts as working in the main checkout.
+  - The in-use check uses each item's starting folder, so a shell that `cd`'d into a worktree isn't seen.
+  - Folder rows that don't fit on screen can still be selected; the overview doesn't scroll.
+  - A single click on a folder row starts claude, where a click on an agent row only opens it.
+  - Once a worktree is removed, its kept branch can't get a new worktree from dispatcher ("branch already exists").
+  - Each overview frame rebuilds the folder list several times (fine at today's sizes).
+  - A worktree can be removed while the claude just closed in it is still stopping.
+  - Saving a project waits on the file lock on the UI thread, so a suspended dispatcher holding it would freeze another one.
+  - Reopening a main checkout can open an agent whose new worktree is still being made, or failed.
+  - Reopening a folder doesn't make the agent's name unique (two `api` worktrees in different repos).
+  - ⌃⇧W does nothing on a folder row, while `x` removes the worktree.
 - [x] **Your `~/.zshrc`** skips the tmux picker inside dispatcher.
 - [x] **`git init` and first commits** (done by you).
 

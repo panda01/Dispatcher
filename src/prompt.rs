@@ -393,10 +393,15 @@ pub struct LinkTerminalForm {
     pub index: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
     CloseAgent(ItemId),
     CloseTerminal(ItemId),
+    /// `git worktree remove path`, run in the repo's main checkout `main`.
+    RemoveWorktree {
+        main: PathBuf,
+        path: PathBuf,
+    },
     Quit,
 }
 

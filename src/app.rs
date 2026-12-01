@@ -1,7 +1,7 @@
 //! App state and behaviour: which agents and terminals exist, which view is
 //! shown, and what every key, click and PTY event does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
@@ -29,6 +29,9 @@ use crate::latency_log::{LatencyLog, Typed};
 use crate::logging::log;
 use crate::mouse_selection::{ClickCounter, extend_selection, grid_point, start_selection};
 use crate::paths::{directory_name, display_path, resolve_directory};
+use crate::projects::{
+    ProjectFolder, ProjectListing, ProjectStore, folder_holding, list_projects, project_folders,
+};
 use crate::prompt::{
     ConfirmAction, Confirmation, LinkChoice, LinkTerminalForm, NameEffect, NewAgentForm,
     NewAgentStep, NewTerminalForm, Prompt, PromptKind, PromptOutcome, TerminalField, TextField,
@@ -39,7 +42,9 @@ use crate::terminal_view::CursorPlacement;
 use crate::ui::layout::{pane_areas, screen_areas, shell_pane_size};
 use crate::ui::{self, ClickTarget, PaneRegion};
 use crate::workspace::{ItemId, ItemKind, Workspace};
-use crate::worktree::{RepoWorktrees, check_new_branch, create_worktree_in_background};
+use crate::worktree::{
+    RepoWorktrees, check_new_branch, create_worktree_in_background, remove_worktree_in_background,
+};
 
 const SCROLL_LINES_PER_WHEEL_TICK: i32 = 3;
 /// Used when the host terminal doesn't report its pixel size.
@@ -84,7 +89,21 @@ pub enum Command {
     Unlink(ItemId),
     Restart(ItemId),
     Close(ItemId),
+    /// Start claude in this project folder (an index into `App::project_folders`),
+    /// or show the agent already working there.
+    ReopenFolder(usize),
+    /// Ask to delete this project worktree's folder (an index into `App::project_folders`).
+    RemoveWorktree(usize),
     Quit,
+}
+
+/// A row the overview's selection can be on, top to bottom: agents, project
+/// folders, then the terminals strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverviewEntry {
+    Item(ItemId),
+    /// An index into `App::project_folders`.
+    Folder(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +147,14 @@ pub struct App {
     expanded_shells: HashMap<ItemId, ItemId>,
     /// Agents waiting for their new worktree (or whose worktree failed).
     worktree_setups: HashMap<ItemId, WorktreeSetup>,
+    /// The repos agents have been started in, saved in `~/.dispatcher/projects.json`.
+    projects: ProjectStore,
+    /// Each project's worktrees, as git last listed them.
+    project_listings: Vec<ProjectListing>,
+    /// Numbers each listing refresh, so a late, older one is dropped.
+    projects_refresh: u64,
+    /// Worktree folders git is deleting right now; they can't be reopened or removed again.
+    removing_worktrees: HashSet<PathBuf>,
     claude_launch: ClaudeLaunch,
     pub view: View,
     pub prompt: Option<Prompt>,
@@ -170,14 +197,25 @@ impl App {
         claude_launch: ClaudeLaunch,
         screen: Rect,
         launch_dir: &Path,
+        projects: ProjectStore,
     ) -> Self {
-        Self {
+        // Shown at once; their worktrees are filled in when git has listed them.
+        let project_listings = projects
+            .roots()
+            .iter()
+            .map(|root| ProjectListing::unlisted(root))
+            .collect();
+        let mut app = Self {
             workspace: Workspace::default(),
             processes: HashMap::new(),
             activities: HashMap::new(),
             dismissed_alerts: HashMap::new(),
             expanded_shells: HashMap::new(),
             worktree_setups: HashMap::new(),
+            projects,
+            project_listings,
+            projects_refresh: 0,
+            removing_worktrees: HashSet::new(),
             claude_launch,
             view: View::Overview,
             prompt: None,
@@ -201,7 +239,9 @@ impl App {
             stopping: Vec::new(),
             should_quit: false,
             fatal_error: None,
-        }
+        };
+        app.refresh_projects();
+        app
     }
 
     pub fn handle(&mut self, event: AppEvent) {
@@ -283,6 +323,22 @@ impl App {
                 }
             }
             AppEvent::WorktreeReady(agent, result) => self.worktree_ready(agent, result),
+            AppEvent::ProjectsListed(refresh, listings) => {
+                if refresh == self.projects_refresh {
+                    self.replace_project_listings(listings);
+                }
+            }
+            AppEvent::WorktreeRemoved(path, result) => {
+                self.removing_worktrees.remove(&path);
+                if let Err(error) = result {
+                    // Git names the folder by its full path, which can push the
+                    // reason off the bar; its name says the same.
+                    let name = directory_name(&path);
+                    let reason = error.replace(&path.display().to_string(), &name);
+                    self.notice = Some(format!("couldn't remove worktree {name}: {reason}"));
+                }
+                self.refresh_projects();
+            }
             AppEvent::CopyToClipboard(session, text) => {
                 self.copy_to_clipboard(text, format!("session {session} (OSC 52)"));
             }
@@ -395,9 +451,41 @@ impl App {
             .find(|(agent, activity)| self.dismissed_alerts.get(agent) != Some(&activity.since))
     }
 
-    /// What the overview's selection points at: agents first, then terminals.
+    /// The agent or terminal the overview's selection is on (`None` on a project folder).
     pub fn selected_overview_item(&self) -> Option<ItemId> {
+        match self.selected_overview_entry()? {
+            OverviewEntry::Item(item) => Some(item),
+            OverviewEntry::Folder(_) => None,
+        }
+    }
+
+    pub fn selected_overview_entry(&self) -> Option<OverviewEntry> {
         self.overview_items().get(self.overview_selection).copied()
+    }
+
+    /// The PROJECTS rows: each project's main checkout, then its worktrees.
+    pub fn project_folders(&self) -> Vec<ProjectFolder> {
+        project_folders(&self.project_listings)
+    }
+
+    /// The agents, then terminals, working in `folders[index]` (the deepest
+    /// project folder holding their cwd).
+    pub fn items_in_folder(&self, folders: &[ProjectFolder], index: usize) -> Vec<ItemId> {
+        let agents = self
+            .workspace
+            .agents
+            .iter()
+            .map(|agent| (agent.id, &agent.cwd));
+        let terminals = self
+            .workspace
+            .terminals
+            .iter()
+            .map(|terminal| (terminal.id, &terminal.cwd));
+        agents
+            .chain(terminals)
+            .filter(|(_, cwd)| folder_holding(folders, cwd) == Some(index))
+            .map(|(item, _)| item)
+            .collect()
     }
 
     /// The item whose pane receives keystrokes.
@@ -453,11 +541,25 @@ impl App {
         Some(stops[(current + 1) % stops.len()])
     }
 
-    fn overview_items(&self) -> Vec<ItemId> {
-        let agents = self.workspace.agents.iter().map(|agent| agent.id);
-        agents
-            .chain(self.workspace.terminals.iter().map(|terminal| terminal.id))
-            .collect()
+    fn overview_items(&self) -> Vec<OverviewEntry> {
+        let agents = self
+            .workspace
+            .agents
+            .iter()
+            .map(|agent| OverviewEntry::Item(agent.id));
+        let folders = (0..self.project_folders().len()).map(OverviewEntry::Folder);
+        let terminals = self
+            .workspace
+            .terminals
+            .iter()
+            .map(|terminal| OverviewEntry::Item(terminal.id));
+        agents.chain(folders).chain(terminals).collect()
+    }
+
+    /// Keeps the selection on a row after rows go away.
+    fn clamp_overview_selection(&mut self) {
+        let item_count = self.overview_items().len();
+        self.overview_selection = self.overview_selection.min(item_count.saturating_sub(1));
     }
 
     /// The agent or terminal whose current process is `session`.
@@ -545,20 +647,20 @@ impl App {
     fn handle_overview_key(&mut self, key: &KeyEvent) {
         let item_count = self.overview_items().len();
         match key.code {
-            KeyCode::Enter => {
-                if let Some(item) = self.selected_overview_item() {
-                    self.run(Command::Open(item));
-                }
-            }
+            KeyCode::Enter => match self.selected_overview_entry() {
+                Some(OverviewEntry::Item(item)) => self.run(Command::Open(item)),
+                Some(OverviewEntry::Folder(folder)) => self.run(Command::ReopenFolder(folder)),
+                None => {}
+            },
             KeyCode::Tab => self.run(Command::NextWaiting),
             KeyCode::Char(digit @ '1'..='3') => self.quick_answer(digit),
             KeyCode::Char('n') => self.run(Command::NewAgent),
             KeyCode::Char('b') => self.run(Command::NewTerminal),
-            KeyCode::Char('x') => {
-                if let Some(item) = self.selected_overview_item() {
-                    self.run(Command::Close(item));
-                }
-            }
+            KeyCode::Char('x') => match self.selected_overview_entry() {
+                Some(OverviewEntry::Item(item)) => self.run(Command::Close(item)),
+                Some(OverviewEntry::Folder(folder)) => self.run(Command::RemoveWorktree(folder)),
+                None => {}
+            },
             KeyCode::Char('q') => self.run(Command::Quit),
             KeyCode::Up | KeyCode::Left | KeyCode::Char('k' | 'h') if item_count > 0 => {
                 self.overview_selection = (self.overview_selection + item_count - 1) % item_count;
@@ -883,6 +985,8 @@ impl App {
                 }
             }
             Command::Close(item) => self.request_close(item),
+            Command::ReopenFolder(folder) => self.reopen_folder(folder),
+            Command::RemoveWorktree(folder) => self.request_remove_worktree(folder),
             Command::Quit => self.request_quit(),
         }
     }
@@ -988,7 +1092,11 @@ impl App {
     }
 
     fn select_in_overview(&mut self, item: ItemId) {
-        if let Some(index) = self.overview_items().iter().position(|id| *id == item) {
+        self.select_overview_entry(OverviewEntry::Item(item));
+    }
+
+    fn select_overview_entry(&mut self, entry: OverviewEntry) {
+        if let Some(index) = self.overview_items().iter().position(|row| *row == entry) {
             self.overview_selection = index;
         }
     }
@@ -1122,7 +1230,166 @@ impl App {
         if still_running {
             self.prompt = Some(Prompt::new(PromptKind::Confirm(confirmation)));
         } else {
-            self.confirm(confirmation.action);
+            self.confirm(confirmation.action.clone());
+        }
+    }
+
+    /// Shows the agent already working in the project folder, or starts a fresh
+    /// claude there, named after its branch (the folder's name for a main checkout).
+    fn reopen_folder(&mut self, index: usize) {
+        let folders = self.project_folders();
+        let Some(folder) = folders.get(index) else {
+            return;
+        };
+        if self.refuse_while_removing(folder) {
+            return;
+        }
+        let working_there = self
+            .items_in_folder(&folders, index)
+            .into_iter()
+            .find(|item| self.workspace.agent(*item).is_some());
+        if let Some(agent) = working_there {
+            self.open(agent);
+            return;
+        }
+        let name = match (&folder.branch, folder.is_root) {
+            (Some(branch), false) => branch.clone(),
+            _ => directory_name(&folder.path),
+        };
+        match self.start_agent(&name, &folder.path) {
+            Ok(agent) => {
+                self.select_in_overview(agent);
+                self.open(agent);
+            }
+            Err(error) => self.notice = Some(format!("couldn't start claude: {error:#}")),
+        }
+    }
+
+    /// Asks before deleting a project worktree's folder. Refused for a main
+    /// checkout, and while an agent or terminal works in the folder.
+    fn request_remove_worktree(&mut self, index: usize) {
+        let folders = self.project_folders();
+        let Some(folder) = folders.get(index) else {
+            return;
+        };
+        if folder.is_root {
+            self.notice = Some("a project's main checkout can't be removed".into());
+            return;
+        }
+        if self.refuse_while_removing(folder) {
+            return;
+        }
+        if let Some(name) = self
+            .items_in_folder(&folders, index)
+            .first()
+            .and_then(|item| self.workspace.name_of(*item))
+        {
+            self.notice = Some(format!("close {name} first: it's working in this worktree"));
+            return;
+        }
+        let branch = folder.branch.clone().unwrap_or_default();
+        let confirmation = Confirmation {
+            question: format!(
+                "remove worktree {branch}? its folder is deleted; branch {branch} stays"
+            ),
+            confirm_label: "remove".into(),
+            action: ConfirmAction::RemoveWorktree {
+                main: folder.main.clone(),
+                path: folder.path.clone(),
+            },
+        };
+        self.prompt = Some(Prompt::new(PromptKind::Confirm(confirmation)));
+    }
+
+    pub fn is_being_removed(&self, folder: &ProjectFolder) -> bool {
+        self.removing_worktrees.contains(&folder.path)
+    }
+
+    /// Says so, and returns true, when git is still deleting `folder`.
+    fn refuse_while_removing(&mut self, folder: &ProjectFolder) -> bool {
+        if !self.is_being_removed(folder) {
+            return false;
+        }
+        let name = folder.branch.as_deref().unwrap_or("this worktree");
+        self.notice = Some(format!("worktree {name} is still being removed"));
+        true
+    }
+
+    /// Replaces the project rows, keeping the overview's selection on the same
+    /// agent, terminal or folder: folder rows can come and go, which moves every
+    /// row after them. A selected worktree that's gone hands the selection to its
+    /// project's main checkout, never to whatever row moved up into its place.
+    fn replace_project_listings(&mut self, listings: Vec<ProjectListing>) {
+        let selected_item = self.selected_overview_item();
+        let selected_folder = match self.selected_overview_entry() {
+            Some(OverviewEntry::Folder(index)) => self
+                .project_folders()
+                .get(index)
+                .map(|folder| (folder.path.clone(), folder.main.clone())),
+            _ => None,
+        };
+        self.project_listings = listings;
+        // Folder click targets name rows by position, which just changed; until
+        // the next frame redraws them, a click on a folder row does nothing.
+        self.click_targets.retain(|target| {
+            !matches!(
+                target.command,
+                Command::ReopenFolder(_) | Command::RemoveWorktree(_)
+            )
+        });
+        if let Some(item) = selected_item {
+            self.select_in_overview(item);
+        } else if let Some((path, main)) = selected_folder {
+            let folders = self.project_folders();
+            let index = folders
+                .iter()
+                .position(|folder| folder.path == path)
+                .or_else(|| folders.iter().position(|folder| folder.path == main));
+            if let Some(index) = index {
+                self.select_overview_entry(OverviewEntry::Folder(index));
+            }
+        }
+        self.clamp_overview_selection();
+    }
+
+    /// Lists every project's worktrees on a thread; `AppEvent::ProjectsListed`
+    /// brings them back, so the UI never waits on git.
+    fn refresh_projects(&mut self) {
+        let roots = self.projects.roots().to_vec();
+        if roots.is_empty() {
+            return;
+        }
+        self.projects_refresh += 1;
+        let refresh = self.projects_refresh;
+        let app_events = self.app_events.clone();
+        let started = std::thread::Builder::new()
+            .name("list projects".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let listings = list_projects(&roots);
+                log(format!(
+                    "listed {} projects in {} ms",
+                    listings.len(),
+                    started.elapsed().as_millis()
+                ));
+                let _ = app_events.send(AppEvent::ProjectsListed(refresh, listings));
+            });
+        if let Err(error) = started {
+            self.notice = Some(format!("couldn't list the projects' worktrees: {error}"));
+        }
+    }
+
+    /// Remembers the repo whose main checkout is `main` as a project.
+    fn record_project(&mut self, main: &Path) {
+        match self.projects.add(main) {
+            Ok(false) => {}
+            Ok(true) => {
+                let mut listings = self.project_listings.clone();
+                listings.push(ProjectListing::unlisted(main));
+                self.replace_project_listings(listings);
+                self.refresh_projects();
+            }
+            Err(error) => self.notice = Some(format!("couldn't save the project: {error:#}")),
         }
     }
 
@@ -1174,7 +1441,7 @@ impl App {
                 Ok(())
             }
             PromptKind::Confirm(confirmation) => {
-                self.confirm(confirmation.action);
+                self.confirm(confirmation.action.clone());
                 Ok(())
             }
         };
@@ -1216,6 +1483,13 @@ impl App {
             agent,
             focus: PaneFocus::Main,
         };
+        if let NewAgentStep::Name {
+            repo: Some(repo), ..
+        } = &form.step
+            && let Some(main) = &repo.main
+        {
+            self.record_project(main);
+        }
         Ok(())
     }
 
@@ -1281,6 +1555,7 @@ impl App {
             Ok(cwd) => {
                 self.worktree_setups.remove(&agent);
                 self.workspace.set_agent_cwd(agent, &cwd);
+                self.refresh_projects();
                 if let Err(error) = self.start_process(agent) {
                     self.notice = Some(format!("couldn't start claude: {error:#}"));
                 }
@@ -1334,10 +1609,21 @@ impl App {
                     self.view = View::Overview;
                 }
             }
+            ConfirmAction::RemoveWorktree { main, path } => {
+                let app_events = self.app_events.clone();
+                let removed_path = path.clone();
+                self.removing_worktrees.insert(path.clone());
+                let started = remove_worktree_in_background(main, path.clone(), move |result| {
+                    let _ = app_events.send(AppEvent::WorktreeRemoved(removed_path, result));
+                });
+                if let Err(error) = started {
+                    self.removing_worktrees.remove(&path);
+                    self.notice = Some(format!("{error:#}"));
+                }
+            }
             ConfirmAction::Quit => self.should_quit = true,
         }
-        let item_count = self.overview_items().len();
-        self.overview_selection = self.overview_selection.min(item_count.saturating_sub(1));
+        self.clamp_overview_selection();
         self.sync_pane_sizes();
     }
 
@@ -1602,6 +1888,7 @@ mod tests {
             claude_launch,
             Rect::new(0, 0, 160, 48),
             Path::new("/tmp"),
+            ProjectStore::load(Path::new("/nonexistent/projects.json")).unwrap(),
         )
     }
 
@@ -1625,6 +1912,189 @@ mod tests {
             panic!("the new-terminal prompt didn't open");
         };
         assert_eq!(form.directory.text(), "/somewhere/else");
+    }
+
+    /// An app with one project, `/code/app` on master, with an `api` worktree inside it.
+    fn app_with_a_project() -> App {
+        let mut app = app_without_processes();
+        app.project_listings = vec![ProjectListing {
+            root: PathBuf::from("/code/app"),
+            root_branch: Some("master".into()),
+            worktrees: vec![crate::worktree::Worktree {
+                branch: "api".into(),
+                path: PathBuf::from("/code/app/.dispatcher/worktrees/api"),
+            }],
+            problem: None,
+        }];
+        app
+    }
+
+    const API_WORKTREE: usize = 1;
+
+    #[test]
+    fn project_folders_sit_between_agents_and_terminals_in_the_overview() {
+        let mut app = app_with_a_project();
+        let agent = app.workspace.add_agent("app", Path::new("/code/app"));
+        let terminal = app.workspace.add_terminal(Path::new("/code"), None, None);
+        assert_eq!(
+            app.overview_items(),
+            [
+                OverviewEntry::Item(agent),
+                OverviewEntry::Folder(0),
+                OverviewEntry::Folder(API_WORKTREE),
+                OverviewEntry::Item(terminal),
+            ]
+        );
+        app.overview_selection = 2;
+        assert_eq!(app.selected_overview_item(), None);
+        assert_eq!(
+            app.selected_overview_entry(),
+            Some(OverviewEntry::Folder(API_WORKTREE))
+        );
+    }
+
+    #[test]
+    fn reopening_a_worktree_shows_the_agent_already_working_there() {
+        let mut app = app_with_a_project();
+        app.workspace.add_agent("app", Path::new("/code/app"));
+        let api = app
+            .workspace
+            .add_agent("api", Path::new("/code/app/.dispatcher/worktrees/api/src"));
+        app.run(Command::ReopenFolder(API_WORKTREE));
+        assert_eq!(
+            app.view,
+            View::Agent {
+                agent: api,
+                focus: PaneFocus::Main
+            }
+        );
+        assert_eq!(app.workspace.agents.len(), 2);
+    }
+
+    #[test]
+    fn a_worktree_in_use_or_a_main_checkout_is_never_offered_for_removal() {
+        let mut app = app_with_a_project();
+        app.workspace.add_terminal(
+            Path::new("/code/app/.dispatcher/worktrees/api"),
+            Some("npm run dev".into()),
+            None,
+        );
+        app.run(Command::RemoveWorktree(API_WORKTREE));
+        assert!(app.prompt.is_none());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("close dev first: it's working in this worktree")
+        );
+        app.run(Command::RemoveWorktree(0));
+        assert!(app.prompt.is_none());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("a project's main checkout can't be removed")
+        );
+    }
+
+    #[test]
+    fn removing_an_unused_worktree_asks_first() {
+        let mut app = app_with_a_project();
+        app.run(Command::RemoveWorktree(API_WORKTREE));
+        let Some(PromptKind::Confirm(confirmation)) =
+            app.prompt.as_ref().map(|prompt| &prompt.kind)
+        else {
+            panic!("no confirmation was asked");
+        };
+        assert_eq!(
+            confirmation.action,
+            ConfirmAction::RemoveWorktree {
+                main: PathBuf::from("/code/app"),
+                path: PathBuf::from("/code/app/.dispatcher/worktrees/api"),
+            }
+        );
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_row_when_project_rows_come_and_go() {
+        let mut app = app_with_a_project();
+        let terminal = app.workspace.add_terminal(Path::new("/code"), None, None);
+        app.select_in_overview(terminal);
+        let mut more = app.project_listings.clone();
+        more[0].worktrees.insert(
+            0,
+            crate::worktree::Worktree {
+                branch: "aaa".into(),
+                path: PathBuf::from("/code/app-aaa"),
+            },
+        );
+        app.replace_project_listings(more.clone());
+        assert_eq!(app.selected_overview_item(), Some(terminal));
+
+        // On a folder row, the selection follows that folder.
+        app.select_overview_entry(OverviewEntry::Folder(2));
+        let selected_path = |app: &App| match app.selected_overview_entry() {
+            Some(OverviewEntry::Folder(index)) => app.project_folders()[index].path.clone(),
+            other => panic!("expected a folder, got {other:?}"),
+        };
+        let api = PathBuf::from("/code/app/.dispatcher/worktrees/api");
+        assert_eq!(selected_path(&app), api);
+        more[0].worktrees.remove(0);
+        app.replace_project_listings(more);
+        assert_eq!(selected_path(&app), api);
+    }
+
+    #[test]
+    fn a_removed_worktrees_selection_goes_to_its_main_checkout_not_the_next_row() {
+        let mut app = app_with_a_project();
+        app.workspace.add_terminal(Path::new("/code"), None, None);
+        app.select_overview_entry(OverviewEntry::Folder(API_WORKTREE));
+        let mut without_api = app.project_listings.clone();
+        without_api[0].worktrees.clear();
+        app.replace_project_listings(without_api);
+        assert_eq!(
+            app.selected_overview_entry(),
+            Some(OverviewEntry::Folder(0))
+        );
+    }
+
+    #[test]
+    fn clicks_on_folder_rows_wait_for_the_redraw_after_the_rows_change() {
+        let mut app = app_with_a_project();
+        let row = Rect::new(0, 5, 160, 1);
+        app.click_targets = vec![
+            ClickTarget {
+                area: row,
+                command: Command::ReopenFolder(API_WORKTREE),
+            },
+            ClickTarget {
+                area: Rect::new(0, 0, 10, 1),
+                command: Command::ShowOverview,
+            },
+        ];
+        app.replace_project_listings(app.project_listings.clone());
+        let commands: Vec<Command> = app
+            .click_targets
+            .iter()
+            .map(|target| target.command)
+            .collect();
+        assert_eq!(commands, [Command::ShowOverview]);
+    }
+
+    #[test]
+    fn a_worktree_being_removed_cant_be_reopened_or_removed_again() {
+        let mut app = app_with_a_project();
+        app.removing_worktrees
+            .insert(PathBuf::from("/code/app/.dispatcher/worktrees/api"));
+        app.run(Command::RemoveWorktree(API_WORKTREE));
+        assert!(app.prompt.is_none());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("worktree api is still being removed")
+        );
+        app.notice = None;
+        app.run(Command::ReopenFolder(API_WORKTREE));
+        assert!(app.workspace.agents.is_empty());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("worktree api is still being removed")
+        );
     }
 
     #[test]

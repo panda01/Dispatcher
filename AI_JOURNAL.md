@@ -4,6 +4,135 @@ What was built in dispatcher, why, and with which tools. Newest entries first.
 
 ---
 
+## 2026-12-01 11:25 EST: Projects: two more code-review fixes
+
+**Request.** Your review stop hook ran `/code-review` after the lock change. It reported 2 important findings and 5 nits. The important ones are fixed and verified here; the nits are listed in `TODO.md`.
+
+**1. A click on a PROJECTS row could act on a different folder** (`App::replace_project_listings`).
+- **Cause.** Click targets name a folder by its row number, from the last frame drawn. If git's listing arrived in the same batch as the click, the rows had already changed under it. At startup, for example, the worktrees appear a few ms after the roots.
+- **Fix.** Replacing the listings drops the folder click targets, including the key bar's `x remove worktree`. A click in that short gap does nothing, and the next frame draws fresh targets.
+
+**2. After a worktree was removed, the selection fell onto the next row.**
+- **Cause.** When the selected folder was gone, the index stayed where it was, so it could land on a terminal. A second `x` would close it, without asking if its process had ended.
+- **Fix.** The selection moves to that project's main checkout.
+
+**Verified end to end** (test tmux `-L dtest`, release build; `~/.dispatcher` removed afterwards):
+- With `↳ feat` selected above a `zsh` terminal, `x` then `y` left the selection on the clone's root row, not on `zsh`.
+- An SGR mouse click on the `↳ feat3` row, sent with `send-keys -l`, started claude in that worktree, so clicks still work after the redraw.
+- The same-batch race can't be timed by hand; a unit test covers it.
+
+**Tests** (145): the selection goes to the main checkout when its worktree goes; folder click targets are dropped when the rows change. Both fail on the old code.
+
+---
+
+## 2026-12-01 11:15 EST: Projects: a lock so two dispatchers don't lose each other's projects
+
+**Request.** You asked what in `projects.json` could be overwritten, then: "we should lock the file".
+
+**Problem.** Each dispatcher read `projects.json` once at startup and wrote its whole list back when it recorded a new repo. With two windows open, the second save dropped the first one's new entry. Both also wrote through the same `projects.json.tmp`, so two saves at once could leave a broken file, and dispatcher would then refuse to start.
+
+**Change** (`ProjectStore::add` in `src/projects.rs`).
+- A save now holds an exclusive lock on `~/.dispatcher/projects.json.lock` (`File::lock`, which is flock). It waits if another dispatcher is saving; a save is a small read and write.
+- Under the lock it reads the file again, adds the new repo to what's there, and writes it back (temp file + rename, as before). This dispatcher's list becomes the file's, so it also picks up repos the other one added.
+- **Why a separate lock file:** saving renames a new `projects.json` into place, so a lock held on the old file wouldn't be seen by the next process that opens the new one.
+- `read_roots` and `write_roots` are now shared by load and save.
+- The format is unchanged.
+
+**Verified end to end.** Two release dispatchers in test tmux sessions (`-L dtest`), each in a different clone, both started with no `projects.json`:
+- the second recorded `clone2`, then the first recorded `clone`;
+- the file held both;
+- the first dispatcher's PROJECTS showed both.
+
+`~/.dispatcher` was removed afterwards. While testing, tmux read the bare target `-t d` as matching `d2`, so exact targets (`-t =d:`) are needed when sessions share a prefix.
+
+**Tests** (143):
+- two stores loaded before either saves keep both projects;
+- 16 threads saving at once lose nothing. Without the lock it failed on every run; with it, it passed 5 runs out of 5.
+
+---
+
+## 2026-11-30 18:20 EST: Projects: two code-review fixes
+
+**Request.** Your review stop hook ran `/code-review` on the projects change. It reported 2 important findings and 7 nits. The important ones are fixed and verified here; the nits are listed in `TODO.md`.
+
+**1. The overview selection could move to a different row** (`App::replace_project_listings` in `src/app.rs`).
+- **Cause.** The selection is a row number. Folder rows sit between agents and terminals, and a background listing can add or drop them. Every row after them then shifted, so `x` could act on a different terminal or folder.
+- **Fix.** Before new listings replace the old ones, the selected agent, terminal or folder path is noted, then selected again by lookup (`select_overview_entry`, also used by `select_in_overview`).
+
+**2. A worktree being deleted could be reopened or removed again.**
+- **Cause.** Nothing tracked a running `git worktree remove`.
+- **Fix.** `removing_worktrees` holds those folders until `WorktreeRemoved` arrives. Reopen and remove are refused with "worktree web is still being removed", and the row shows `removing…`.
+
+**Verified end to end** (same rig; a worktree with 90,000 committed files, so git took about 5 s to delete it):
+- After `x` `y`, the row showed `removing…`, and Enter on it gave the notice and started nothing.
+- Down moved the selection to the `zsh` terminal, and it stayed there when the row went away. Removing a row is a case the old clamp also happened to get right; the unit test covers adding one.
+- `git branch` still listed `web`.
+
+**Tests** (141): the selection stays on a terminal when a folder row is added before it, and on a folder when another goes; a worktree being removed can't be reopened or removed again. Both fail on the old code.
+
+---
+
+## 2026-11-30 17:55 EST: Projects: remembered repos and their worktrees
+
+**Request.** "I want to introduce the concept of projects to this. We can save a config in a json file, but essentially each root git repo that has been opened would be a project, and any worktrees in it would be an indented list that can be reopened, or removed."
+
+**Your choices, from the plan review:**
+- a PROJECTS section in the overview, between the agents and the TERMINALS strip, in the same ↑↓ selection;
+- reopening starts a fresh claude, or shows the agent already there;
+- removing deletes the folder and keeps the branch, with no `--force`;
+- every worktree of the repo with a branch is listed;
+- the file lives at `~/.dispatcher/projects.json` (moved there from `~/.config/dispatcher` in review).
+
+**What was built:**
+- **The list** (`src/projects.rs`, new). `ProjectStore` keeps the repos' main checkouts, in the order first opened.
+  - Only roots are saved; worktrees are always read from git, so the list can't drift from disk.
+  - It's saved with a temp file and a rename.
+  - A file that won't parse stops startup with its path and the parse error. It's loaded before the UI takes over the terminal, and it's never overwritten.
+  - The `serde` derive was added; serde was already a dependency of serde_json.
+- **Recording.** `App::create_agent` adds the repo's main checkout whenever the new-agent form found one. Folders outside git and bare-main repos are skipped.
+- **Listing without waiting.**
+  - Roots show at once, and `refresh_projects` lists their worktrees on a thread (`AppEvent::ProjectsListed`). A refresh counter drops late, older results.
+  - It runs at startup, after a project is added, after a worktree is created, and after one is removed.
+  - Relaunch: first frame in 2-5 ms, listing about 10-17 ms later.
+- **Selection** (`OverviewEntry`). The overview's rows are now agents, then project folders, then terminals. `selected_overview_item` still returns only agents and terminals, so existing callers are unchanged.
+- **Reopen** (`Command::ReopenFolder`, Enter or a click).
+  - If an agent's cwd is in that folder, it shows that agent. The deepest folder wins, since `.dispatcher/worktrees/*` sit inside the root.
+  - Otherwise it starts claude there, named after the branch (or the folder, for a root).
+- **Remove** (`Command::RemoveWorktree`, `x`).
+  - Refused for a main checkout, and while an agent or terminal works in the folder ("close api first").
+  - Otherwise it asks first, then runs `git worktree remove` on a thread (`worktree::remove_worktree_in_background`).
+  - Git's refusal is shown with the long path replaced by the folder's name, because the first run cut the reason off the bar.
+- **Drawing** (`src/ui/overview.rs`).
+  - A root row shows its path, its branch and the agents in it.
+  - A worktree row shows `↳ branch`, its path (relative to the root when inside it, so the agent markers fit; the first run pushed them off screen), and its agents.
+  - The key bar on a folder shows `enter reopen`, plus `x remove worktree` on worktrees.
+
+**Verified end to end** (test tmux `-L dtest`, 160×48, release build, a scratch clone with an origin; `~/.dispatcher` didn't exist before and was removed afterwards):
+
+| Check | Result |
+|---|---|
+| Agent in the clone | PROJECTS showed the root, `master` and `○ clone`; `projects.json` held the root |
+| Agent named `api` | `↳ api  .dispatcher/worktrees/api  ○ api` appeared once the worktree was made |
+| Quit and relaunch | Project and worktree came back; first frame in 5 ms |
+| Enter on `↳ api` with no agent | Fresh claude in the worktree; Enter on the root started one there too |
+| Enter on `↳ api` with its agent running | Jumped to it; still one `claude --name api` process |
+| `x` while its agent ran | "close api first: it's working in this worktree" |
+| Agent closed, `x`, `y` | Folder gone, `git branch` still lists `api`, row gone |
+| Untracked file in `web`, `x`, `y` | "couldn't remove worktree web: fatal: 'web' contains modified or untracked files, use --force to delete it"; folder kept |
+| Garbage in `projects.json` | Exit 1: "…/projects.json isn't valid projects JSON: expected value at line 1 column 15"; file unchanged |
+
+**Tests** (139, up from 128):
+- the store: missing file, corrupt file, saved once each, in order;
+- a gone folder;
+- folder order and deepest match;
+- `remove_worktree` keeps the branch, and refuses a dirty worktree;
+- overview order;
+- reopen jumps to the existing agent;
+- removal refused in use or for a root;
+- removal asks first.
+
+---
+
 ## 2026-11-30 09:47 EST: New agents start in the launch folder
 
 **Request.** "when we go to make a new agent it should always be at the root folder we started the dispatcher in, not the folder we last opened."

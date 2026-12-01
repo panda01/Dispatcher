@@ -7,7 +7,7 @@ use ratatui::style::Style;
 
 use super::status::agent_badge;
 use super::{FrameRecord, RowWriter, text_width, theme};
-use crate::app::{App, Command, PaneFocus, ProcessStatus, View};
+use crate::app::{App, Command, OverviewEntry, PaneFocus, ProcessStatus, View};
 use crate::paths::display_path;
 use crate::prompt::{
     Completion, NameEffect, NewAgentStep, Prompt, PromptKind, TerminalField, TextField,
@@ -115,6 +115,28 @@ pub fn draw_key_bar(app: &App, area: Rect, buf: &mut Buffer, record: &mut FrameR
     // Owns the ⌃⇧T label, which names where focus goes next.
     let focus_label: String;
     let (left, right): (Vec<KeyHint>, Vec<KeyHint>) = match app.view {
+        View::Overview
+            if let Some(OverviewEntry::Folder(folder)) = app.selected_overview_entry() =>
+        {
+            let mut left = vec![("enter", "reopen", Some(Command::ReopenFolder(folder)))];
+            let is_worktree = app
+                .project_folders()
+                .get(folder)
+                .is_some_and(|folder| !folder.is_root);
+            if is_worktree {
+                left.push((
+                    "x",
+                    "remove worktree",
+                    Some(Command::RemoveWorktree(folder)),
+                ));
+            }
+            left.extend([
+                ("n", "+ agent", Some(Command::NewAgent)),
+                ("b", "+ terminal", Some(Command::NewTerminal)),
+                ("↑↓", "select", None),
+            ]);
+            (left, vec![("q", "quit", Some(Command::Quit))])
+        }
         View::Overview => (
             vec![
                 ("enter", "open", selected.map(Command::Open)),

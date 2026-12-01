@@ -89,6 +89,13 @@ impl Workspace {
         }
     }
 
+    /// The name of the agent or terminal `id`.
+    pub fn name_of(&self, id: ItemId) -> Option<&str> {
+        self.agent(id)
+            .map(|agent| agent.name.as_str())
+            .or_else(|| self.terminal(id).map(|terminal| terminal.name.as_str()))
+    }
+
     pub fn agent(&self, id: ItemId) -> Option<&Agent> {
         self.agents.iter().find(|agent| agent.id == id)
     }

@@ -11,6 +11,7 @@ mod latency_log;
 mod logging;
 mod mouse_selection;
 mod paths;
+mod projects;
 mod prompt;
 mod pty_events;
 mod pty_session;
@@ -38,6 +39,7 @@ use crate::clipboard::Clipboard;
 use crate::frame_writer::{FIRST_FRAME, FrameSender, FrameWriter};
 use crate::host_terminal::HostOutput;
 use crate::logging::log;
+use crate::projects::ProjectStore;
 
 /// Redraws are capped at ~120 per second; bursts of output merge into one frame.
 /// A new frame also waits until the host has taken the previous one.
@@ -69,13 +71,15 @@ fn run(launched_at: Instant) -> Result<()> {
     log("starting");
     log(latency_log::thresholds_line());
     let cwd = std::env::current_dir().context("reading the current directory")?;
+    // Before the UI takes over the terminal, so a broken file is reported plainly.
+    let projects = ProjectStore::load(&paths::projects_file()?)?;
 
     host_terminal::install_panic_hook();
     host_terminal::enter_raw_mode().context("switching the terminal to raw mode")?;
     let host = host_colors::query_host_terminal();
     let result = host_terminal::enter_ui(host.supports_kitty_keyboard)
         .context("preparing the terminal")
-        .and_then(|()| run_ui(launched_at, host, &cwd));
+        .and_then(|()| run_ui(launched_at, host, &cwd, projects));
     host_terminal::restore();
     result
 }
@@ -84,6 +88,7 @@ fn run_ui(
     launched_at: Instant,
     host: host_colors::HostTerminalInfo,
     cwd: &std::path::Path,
+    projects: ProjectStore,
 ) -> Result<()> {
     let (app_events, events) = mpsc::channel();
     let (frame_writer, mut frame_sender) = frame_writer::start(HostOutput, app_events.clone())?;
@@ -108,6 +113,7 @@ fn run_ui(
         claude_launch,
         Rect::new(0, 0, size.width, size.height),
         cwd,
+        projects,
     );
     let result = run_event_loop(
         &mut terminal,
